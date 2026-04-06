@@ -3,9 +3,9 @@
 import sys
 import os
 import shutil
+import signal
 import pexpect
 import threading
-import subprocess
 import time
 import socket
 from rich.console import Console
@@ -22,18 +22,10 @@ console = Console(no_color=True, highlight=False)
 def check_host(hostname, port=23):
     """Check if host is alive via ping and if telnet port is open."""
     try:
-        # Quick Socket check (Telnet port) - faster and more reliable than ping for services
         with socket.create_connection((hostname, port), timeout=0.5):
             return True
     except (socket.timeout, ConnectionRefusedError, OSError):
         return False
-
-def detect_exit_input(data, state):
-    """Input filter to detect when user types 'exit' command."""
-    # Check if user input contains 'exit' followed by return
-    if b'exit\r' in data or b'exit\n' in data:
-        state["user_exit"] = True
-    return data
 
 def monitor_connection(hostname, child, stop_event, state):
     failures = 0
@@ -46,22 +38,46 @@ def monitor_connection(hostname, child, stop_event, state):
                 try:
                     if child.isalive():
                         child.terminate(force=True)
-                except:
+                except Exception:
                     pass
                 break
         else:
             failures = 0
+        stop_event.wait(1.0)
 
-        for _ in range(10):
-            if stop_event.is_set():
+def telnet_connect(hostname):
+    """Spawn a telnet session and authenticate. Returns the child process."""
+    child = pexpect.spawn("telnet", [hostname], encoding='utf-8', timeout=5)
+    index = child.expect(["login:", pexpect.EOF, pexpect.TIMEOUT])
+    if index != 0:
+        raise pexpect.EOF("Target not ready")
+    child.sendline(username)
+    child.expect("Password:", timeout=5)
+    child.sendline(password)
+    return child
+
+def wait_for_host(hostname, start_time):
+    """Block until host is reachable, showing an animated spinner with elapsed time."""
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}"),
+        console=console,
+        transient=True,
+    ) as progress:
+        task = progress.add_task("", total=None)
+        while True:
+            elapsed = int(time.time() - start_time)
+            progress.update(task, description=f"Waiting for host availability... {elapsed}s")
+            if check_host(hostname):
                 break
-            time.sleep(0.1)
+            time.sleep(1)
+    console.print(f"✓ Waiting for host availability... {int(time.time() - start_time)}s")
 
 def main():
     rlwrap_path = shutil.which("rlwrap")
     if rlwrap_path and "RLWRAP_COMMAND" not in os.environ:
         os.environ["RLWRAP_COMMAND"] = "telup"
-        os.execv(rlwrap_path, ["rlwrap", "-a", "-c", "-C", "telup", sys.executable] + sys.argv)
+        os.execv(rlwrap_path, ["rlwrap", "-a", "-c", "-m", "-C", "telup", sys.executable] + sys.argv)
 
     if len(sys.argv) > 1:
         option = sys.argv[1]
@@ -71,8 +87,8 @@ def main():
         print("2) wifi")
         try:
             option = input("→ ")
-        except KeyboardInterrupt:
-            print("\nInterrupted by user. Exiting.")
+        except (KeyboardInterrupt, EOFError):
+            console.print("\n✗ Session terminated by user.")
             sys.exit(0)
 
     if option == "1":
@@ -90,71 +106,28 @@ def main():
     while True:
         child = None
         stop_event = threading.Event()
-        monitor_state = {"forced_disconnect": False, "user_exit": False}
+        monitor_state = {"forced_disconnect": False, "user_quit": False}
         monitor_thread = None
 
         try:
-            # Reconnection phase (with spinner and duration)
             if start_time is not None:
-                # Loop until connection succeeds or interrupted
-                with Progress(
-                    SpinnerColumn(),
-                    TextColumn("{task.description}"),
-                    console=console,
-                    transient=True  # Remove spinner after completion
-                ) as progress:
-                    task = progress.add_task("", total=None)
-                    while True:
-                        elapsed = int(time.time() - start_time)
-                        progress.update(task, description=f"Waiting for host availability... {elapsed}s")
+                wait_for_host(hostname, start_time)
 
-                        if check_host(hostname):
-                            break
-
-                        time.sleep(1)
-
-                # Print final status with checkmark
-                elapsed_final = int(time.time() - start_time)
-                console.print(f"✓ Waiting for host availability... {elapsed_final}s")
-
-            # Initial connection or reconnection - perform connection with spinner for initial
             if start_time is None:
-                # Initial connection phase with spinner
                 with Progress(
                     SpinnerColumn(),
                     TextColumn("{task.description}"),
                     console=console,
-                    transient=True  # Don't keep initial connection spinner
+                    transient=True,
                 ) as progress:
                     progress.add_task(f"Connecting via {connection_type}", total=None)
-
-                    # Spawn telnet with 5s timeout as requested
-                    child = pexpect.spawn("telnet", [hostname], encoding='utf-8', timeout=5)
-
-                    index = child.expect(["login:", pexpect.EOF, pexpect.TIMEOUT])
-                    if index != 0:
-                        raise pexpect.EOF("Target not ready")
-
-                    child.sendline(username)
-                    child.expect("Password:", timeout=5)
-                    child.sendline(password)
-
-                console.print("✓ Connection successful")
+                    child = telnet_connect(hostname)
             else:
-                # Reconnection (no spinner here, just connect)
-                child = pexpect.spawn("telnet", [hostname], encoding='utf-8', timeout=5)
+                child = telnet_connect(hostname)
 
-                index = child.expect(["login:", pexpect.EOF, pexpect.TIMEOUT])
-                if index != 0:
-                    raise pexpect.EOF("Target not ready")
+            console.print("✓ Connection successful")
+            start_time = None
 
-                child.sendline(username)
-                child.expect("Password:", timeout=5)
-                child.sendline(password)
-
-                console.print("✓ Connection successful")
-            start_time = None # Reset start_time on success
-            
             monitor_thread = threading.Thread(
                 target=monitor_connection,
                 args=(hostname, child, stop_event, monitor_state)
@@ -162,40 +135,60 @@ def main():
             monitor_thread.daemon = True
             monitor_thread.start()
 
-            # Use input filter to detect exit command
-            child.interact(input_filter=lambda data: detect_exit_input(data, monitor_state))
+            def _sigint_handler(_sig, _frame):
+                monitor_state["user_quit"] = True
+                try:
+                    if child.isalive():
+                        child.terminate(force=True)
+                except Exception:
+                    pass
 
-            # Check if user explicitly typed exit
-            if monitor_state.get("user_exit", False):
-                console.print("Session ended by user.")
+            signal.signal(signal.SIGINT, _sigint_handler)
+            child.interact()
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+            if monitor_state["user_quit"]:
+                console.print("✗ Session terminated by user.")
                 break
 
             if monitor_state["forced_disconnect"]:
-                if start_time is None: start_time = time.time()
+                if start_time is None:
+                    start_time = time.time()
                 continue
 
             if not child.isalive():
-                if start_time is None: start_time = time.time()
+                child.wait()
+                if child.exitstatus == 0:
+                    # Distinguish voluntary exit from reboot: after a clean exit
+                    # the host stays up immediately; after reboot it goes down.
+                    # Poll for up to 3s — exit early if host responds (normal exit).
+                    reconnecting = True
+                    for _ in range(3):
+                        if check_host(hostname):
+                            console.print("✗ Session terminated by user.")
+                            reconnecting = False
+                            break
+                        time.sleep(1)
+                    if not reconnecting:
+                        break
+                if start_time is None:
+                    start_time = time.time()
                 continue
-            else:
-                console.print("Session ended by user.")
-                break
-            
-        except (pexpect.TIMEOUT, pexpect.EOF, Exception):
+
+        except Exception:
             if start_time is None:
                 start_time = time.time()
-            # The inner loop will handle the 10s wait and spinner
             continue
-        except KeyboardInterrupt:
-            console.print("\n⚠ Interrupted by user. Exiting.")
-            break
         finally:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
             stop_event.set()
             if monitor_thread and monitor_thread.is_alive():
                 monitor_thread.join(timeout=0.2)
             if child and child.isalive():
-                try: child.terminate(force=True)
-                except: pass
+                try:
+                    child.terminate(force=True)
+                except Exception:
+                    pass
 
 if __name__ == "__main__":
     main()
