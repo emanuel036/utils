@@ -2,8 +2,13 @@
 
 import sys
 import os
-import shutil
+import errno
+import fcntl
+import struct
 import signal
+import tty
+import termios
+import select
 import pexpect
 import threading
 import time
@@ -11,29 +16,42 @@ import socket
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
-# Define variables
-hostname_ethernet = "192.168.1.100"
-hostname_wifi = "192.168.240.1"
-username = "root"
-password = "RMSoft1107"
+# Connection targets
+HOSTNAME_ETHERNET = "192.168.1.100"
+HOSTNAME_WIFI = "192.168.240.1"
+USERNAME = "root"
+PASSWORD = "RMSoft1107"
 
 console = Console(no_color=True, highlight=False)
 
+
 def check_host(hostname, port=23):
-    """Check if host is alive via ping and if telnet port is open."""
+    """Check if telnet port is reachable."""
     try:
-        with socket.create_connection((hostname, port), timeout=0.5):
+        with socket.create_connection(
+            (hostname, port), timeout=0.5
+        ):
             return True
     except (socket.timeout, ConnectionRefusedError, OSError):
         return False
 
+
 def monitor_connection(hostname, child, stop_event, state):
+    """Background thread that detects connection loss.
+
+    After 2 consecutive failures, forcefully terminates the
+    child process and signals forced_disconnect.
+    """
     failures = 0
     while not stop_event.is_set():
         if not check_host(hostname):
             failures += 1
             if failures >= 2:
-                console.print("✗ Connection lost (Device unreachable or service down).")
+                console.print(
+                    "\n\u2717 Connection lost"
+                    " (Device unreachable or"
+                    " service down)."
+                )
                 state["forced_disconnect"] = True
                 try:
                     if child.isalive():
@@ -45,40 +63,122 @@ def monitor_connection(hostname, child, stop_event, state):
             failures = 0
         stop_event.wait(1.0)
 
+
 def telnet_connect(hostname):
-    """Spawn a telnet session and authenticate. Returns the child process."""
-    child = pexpect.spawn("telnet", [hostname], encoding='utf-8', timeout=5)
-    index = child.expect(["login:", pexpect.EOF, pexpect.TIMEOUT])
+    """Spawn telnet and authenticate.
+
+    Returns:
+        The pexpect child process, authenticated and ready.
+
+    Raises:
+        pexpect.EOF: If the target is not ready.
+    """
+    child = pexpect.spawn(
+        "telnet", [hostname],
+        encoding="utf-8", timeout=5,
+    )
+    index = child.expect(
+        ["login:", pexpect.EOF, pexpect.TIMEOUT]
+    )
     if index != 0:
         raise pexpect.EOF("Target not ready")
-    child.sendline(username)
+    child.sendline(USERNAME)
     child.expect("Password:", timeout=5)
-    child.sendline(password)
+    child.sendline(PASSWORD)
     return child
 
+
 def wait_for_host(hostname, start_time):
-    """Block until host is reachable, showing an animated spinner with elapsed time."""
+    """Block until host is reachable with spinner."""
     with Progress(
         SpinnerColumn(),
         TextColumn("{task.description}"),
         console=console,
-        transient=True,
+        transient=False,
     ) as progress:
         task = progress.add_task("", total=None)
         while True:
             elapsed = int(time.time() - start_time)
-            progress.update(task, description=f"Waiting for host availability... {elapsed}s")
+            progress.update(
+                task,
+                description=(
+                    "Waiting for host"
+                    f" availability... {elapsed}s"
+                ),
+            )
             if check_host(hostname):
+                progress.update(
+                    task,
+                    description=(
+                        "\u2713 Waiting for host"
+                        f" availability... {elapsed}s"
+                    ),
+                )
                 break
             time.sleep(1)
-    console.print(f"✓ Waiting for host availability... {int(time.time() - start_time)}s")
+
+
+def interactive_session(child):
+    """Run interactive telnet session via a select-based loop.
+
+    Forwards stdin directly to the child PTY and child output
+    directly to stdout, preserving raw TTY mode and SIGWINCH
+    propagation.
+    """
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    child_fd = child.child_fd
+    old_attrs = termios.tcgetattr(stdin_fd)
+
+    def sigwinch_handler(_sig, _frame):
+        s = struct.pack("HHHH", 0, 0, 0, 0)
+        result = fcntl.ioctl(
+            stdout_fd, termios.TIOCGWINSZ, s
+        )
+        rows, cols = struct.unpack("HHHH", result)[:2]
+        if not child.closed:
+            child.setwinsize(rows, cols)
+
+    tty.setraw(stdin_fd)
+    old_sigwinch = signal.getsignal(signal.SIGWINCH)
+    signal.signal(signal.SIGWINCH, sigwinch_handler)
+
+    try:
+        while child.isalive():
+            try:
+                r, _, _ = select.select(
+                    [child_fd, stdin_fd], [], [],
+                )
+            except (
+                select.error, InterruptedError, OSError
+            ):
+                continue
+
+            if child_fd in r:
+                try:
+                    data = os.read(child_fd, 1024)
+                except OSError as e:
+                    if e.errno == errno.EIO:
+                        break
+                    raise
+                if not data:
+                    break
+                os.write(stdout_fd, data)
+
+            if stdin_fd in r:
+                data = os.read(stdin_fd, 1024)
+                if not data:
+                    break
+                os.write(child_fd, data)
+    finally:
+        termios.tcsetattr(
+            stdin_fd, termios.TCSAFLUSH, old_attrs
+        )
+        signal.signal(signal.SIGWINCH, old_sigwinch)
+
 
 def main():
-    rlwrap_path = shutil.which("rlwrap")
-    if rlwrap_path and "RLWRAP_COMMAND" not in os.environ:
-        os.environ["RLWRAP_COMMAND"] = "telup"
-        os.execv(rlwrap_path, ["rlwrap", "-a", "-c", "-m", "-C", "telup", sys.executable] + sys.argv)
-
+    """Entry point: argument parsing and reconnection loop."""
     if len(sys.argv) > 1:
         option = sys.argv[1]
     else:
@@ -86,19 +186,24 @@ def main():
         print("1) ethernet")
         print("2) wifi")
         try:
-            option = input("→ ")
+            option = input("\u2192 ")
         except (KeyboardInterrupt, EOFError):
-            console.print("\n✗ Session terminated by user.")
+            console.print(
+                "\n\u2717 Session terminated by user."
+            )
             sys.exit(0)
 
     if option == "1":
-        hostname = hostname_ethernet
+        hostname = HOSTNAME_ETHERNET
         connection_type = "ethernet"
     elif option == "2":
-        hostname = hostname_wifi
+        hostname = HOSTNAME_WIFI
         connection_type = "wifi"
     else:
-        console.print("⚠ Invalid option. Use '1' for ethernet or '2' for wifi.")
+        console.print(
+            "\u26a0 Invalid option."
+            " Use '1' for ethernet or '2' for wifi."
+        )
         sys.exit(1)
 
     start_time = None
@@ -106,7 +211,7 @@ def main():
     while True:
         child = None
         stop_event = threading.Event()
-        monitor_state = {"forced_disconnect": False, "user_quit": False}
+        monitor_state = {"forced_disconnect": False}
         monitor_thread = None
 
         try:
@@ -114,42 +219,26 @@ def main():
                 wait_for_host(hostname, start_time)
 
             if start_time is None:
-                with Progress(
-                    SpinnerColumn(),
-                    TextColumn("{task.description}"),
-                    console=console,
-                    transient=True,
-                ) as progress:
-                    progress.add_task(f"Connecting via {connection_type}", total=None)
-                    child = telnet_connect(hostname)
+                child = telnet_connect(hostname)
+                console.print(
+                    f"\u2713 Connected via {connection_type}"
+                )
             else:
                 child = telnet_connect(hostname)
-
-            console.print("✓ Connection successful")
+                console.print("\u2713 Connection successful")
             start_time = None
 
             monitor_thread = threading.Thread(
                 target=monitor_connection,
-                args=(hostname, child, stop_event, monitor_state)
+                args=(
+                    hostname, child,
+                    stop_event, monitor_state,
+                ),
             )
             monitor_thread.daemon = True
             monitor_thread.start()
 
-            def _sigint_handler(_sig, _frame):
-                monitor_state["user_quit"] = True
-                try:
-                    if child.isalive():
-                        child.terminate(force=True)
-                except Exception:
-                    pass
-
-            signal.signal(signal.SIGINT, _sigint_handler)
-            child.interact()
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
-
-            if monitor_state["user_quit"]:
-                console.print("✗ Session terminated by user.")
-                break
+            interactive_session(child)
 
             if monitor_state["forced_disconnect"]:
                 if start_time is None:
@@ -159,13 +248,14 @@ def main():
             if not child.isalive():
                 child.wait()
                 if child.exitstatus == 0:
-                    # Distinguish voluntary exit from reboot: after a clean exit
-                    # the host stays up immediately; after reboot it goes down.
-                    # Poll for up to 3s — exit early if host responds (normal exit).
                     reconnecting = True
                     for _ in range(3):
                         if check_host(hostname):
-                            console.print("✗ Session terminated by user.")
+                            console.print(
+                                "\u2717 Session"
+                                " terminated"
+                                " by user."
+                            )
                             reconnecting = False
                             break
                         time.sleep(1)
@@ -180,15 +270,18 @@ def main():
                 start_time = time.time()
             continue
         finally:
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
             stop_event.set()
-            if monitor_thread and monitor_thread.is_alive():
+            if (
+                monitor_thread
+                and monitor_thread.is_alive()
+            ):
                 monitor_thread.join(timeout=0.2)
             if child and child.isalive():
                 try:
                     child.terminate(force=True)
                 except Exception:
                     pass
+
 
 if __name__ == "__main__":
     main()
