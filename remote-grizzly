@@ -1,12 +1,13 @@
 #!/bin/bash
 
-# SSH connection to Grizzly devices via tunnel ports
+# SSH connection to Grizzly devices via SDP DSN resolution
 
 function usage()
 {
-	echo "Usage: remote-grizzly port1 [port2 port3 ...]"
-	echo "    port: SSH tunnel port on the Grizzly device"
-	echo "    Multiple ports can be provided to execute commands on multiple devices"
+	echo "Usage: remote-grizzly <dsn>"
+	echo "    dsn: The DSN of the Grizzly device to connect to"
+	echo
+	echo "This script resolves the DSN via SDP and opens an SSH connection to the device."
 	echo
 	exit 1
 }
@@ -15,64 +16,116 @@ if [ -z "$1" ]; then
 	usage
 fi
 
-IP="172.23.14.14"
+DSN=$1
+
 USER=epereir
 JUMP_BOX="jumpbox.fleethealth.io"
-PORTS=("$@")
 
 PCG_KEY="${HOME}/.ssh/id_rsa.pcg"
-OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa" 
+OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa"
 ENV_KEY="${HOME}/.ssh/id_rsa"
+
+SDP_IP="172.23.14.14"
+MAX_CONNECT_SECONDS=60
+SDP_URL="http://${SDP_IP}:8080/session/${DSN}"
+
+# Resolve DSN to SSH port+IP via SDP
+echo "Resolving DSN $DSN via SDP..."
+
+POLL_DONE=0
+
+GET_RESP=$(ssh $OPTS -i $ENV_KEY ${USER}@$JUMP_BOX "curl -s -X GET $SDP_URL -w \"\n\tResponse code: %{http_code}\"")
+if [[ "$GET_RESP" == *"404" ]]; then
+    echo "Initiating SDP connection..."
+    PUT_RESP=$(ssh $OPTS -i $ENV_KEY ${USER}@$JUMP_BOX "curl -s -X PUT $SDP_URL -w \"\n\tResponse code: %{http_code}\"")
+    if [[ "$PUT_RESP" != *"200" ]] && [[ "$PUT_RESP" != *"202" ]]; then
+        echo "Failed to initiate SDP session: $PUT_RESP"
+        exit 1
+    fi
+else
+    if [[ "$GET_RESP" == *"200" ]]; then
+        echo "Established SDP session found"
+        POLL_DONE=1
+    elif [[ "$GET_RESP" == *"304" ]]; then
+        echo "Pending SDP session found"
+    else
+        POLL_DONE=1
+    fi
+fi
+
+if (( POLL_DONE == 0 )); then
+    echo -n "Polling for SDP connection..."
+    for ((i = 0; i < MAX_CONNECT_SECONDS; ++i)); do
+        GET_RESP=$(ssh $OPTS -i $ENV_KEY ${USER}@$JUMP_BOX "curl -s -X GET $SDP_URL -w \"\n\tResponse code: %{http_code}\"")
+        if [[ "$GET_RESP" != *"304" ]]; then
+            POLL_DONE=1
+            break
+        fi
+        sleep 1
+        echo -n "."
+    done
+    echo
+fi
+
+if (( POLL_DONE != 1 )); then
+    echo "Failed to connect to DSN $DSN within $MAX_CONNECT_SECONDS seconds"
+    exit 1
+fi
+if [[ "$GET_RESP" != *"200" ]]; then
+    echo "SDP session query failed: $GET_RESP"
+    exit 1
+fi
+if [[ "$GET_RESP" =~ \"local\":22,\"remote\":([0-9]+).*\"originatingHostIp\":\"([0-9.]+)\".*\"endTime\":\"([0-9T:Z.-]+)\" ]]; then
+    PORT=${BASH_REMATCH[1]}
+    IP=${BASH_REMATCH[2]}
+    END_TIME=${BASH_REMATCH[3]}
+else
+    echo "Failed to parse SDP response: $GET_RESP"
+    exit 1
+fi
+
+echo "Resolved DSN $DSN to ${IP}:${PORT} (session ends at ${END_TIME})"
 
 # Helper function to run SSH with warning filtering
 function run_ssh() {
-  local port=$1
-  shift
-  
   local temp_err=$(mktemp)
   local temp_out=$(mktemp)
-  
-  # Execute SSH command with timeout and capture output/errors
-  timeout 30s ssh $OPTS -o ProxyCommand="ssh -W %h:%p $OPTS -i $ENV_KEY ${USER}@$IP" -p $port -i $PCG_KEY root@localhost "$@" > "$temp_out" 2> "$temp_err"
+
+  timeout 30s ssh $OPTS -o ProxyCommand="ssh -W %h:%p $OPTS -i $ENV_KEY ${USER}@$IP" -p $PORT -i $PCG_KEY root@localhost "$@" > "$temp_out" 2> "$temp_err"
   local ret=$?
-  
-  # Display filtered output
+
   [ -s "$temp_out" ] && cat "$temp_out"
-  
+
   if [ $ret -ne 0 ]; then
     if [ $ret -eq 124 ]; then
-      echo "Connection timed out after 30 seconds. Skipping to next port."
+      echo "Connection timed out after 30 seconds."
     elif grep -q "Connection refused" "$temp_err"; then
       echo "Connection refused"
     else
       grep -v -E "(Warning: Permanently added|Pseudo-terminal will not be allocated|stdin: is not a tty)" "$temp_err" >&2
     fi
   fi
-  
-  # Clean up temp files
+
   rm -f "$temp_err" "$temp_out"
   return $ret
 }
 
 # Helper function to run SCP
 function run_scp() {
-  local port=$1
-  local src=$2
-  local dest=$3
-  
-  scp -O $OPTS -o ProxyCommand="ssh -W %h:%p $OPTS -i $ENV_KEY ${USER}@$IP" -P $port -i $PCG_KEY \
+  local src=$1
+  local dest=$2
+
+  scp -O $OPTS -o ProxyCommand="ssh -W %h:%p $OPTS -i $ENV_KEY ${USER}@$IP" -P $PORT -i $PCG_KEY \
     $src $dest
   return $?
 }
 
 # Connect to remote shell via SSH
 function connect_shell() {
-  local port=$1
-  echo "Connecting to Grizzly at $port..."
-  ssh $OPTS -t -o ProxyCommand="ssh -W %h:%p $OPTS -i $ENV_KEY ${USER}@$IP" -p $port -i $PCG_KEY root@localhost
+  echo "Connecting to Grizzly DSN $DSN at ${IP}:${PORT}..."
+  ssh $OPTS -t -o ProxyCommand="ssh -W %h:%p $OPTS -i $ENV_KEY ${USER}@$IP" -p $PORT -i $PCG_KEY root@localhost
   local ret=$?
-  
-  # Check if connection failed
+
   if [ $ret -ne 0 ]; then
     echo "Connection failed with code $ret"
   fi
@@ -81,15 +134,14 @@ function connect_shell() {
 
 # Get all .cantrace files from /opt/data
 function get_files() {
-  local port=$1
   local REMOTE_DIR="/opt/data"
   local PATTERN="*.cantrace"
-  
-  echo "Getting cantrace files from port $port..."
-  run_scp "$port" "root@localhost:${REMOTE_DIR}/${PATTERN}" "$(pwd)/"
-    
+
+  echo "Getting cantrace files for DSN $DSN..."
+  run_scp "root@localhost:${REMOTE_DIR}/${PATTERN}" "$(pwd)/"
+
   echo "Cleaning remote files and stopping tmux session..."
-  run_ssh "$port" << 'EOF'
+  run_ssh << 'EOF'
     tmux kill-server 2>/dev/null
     rm -f /opt/data/*.cantrace 2>/dev/null
     echo "Cleanup completed."
@@ -98,13 +150,12 @@ EOF
 
 # Start CAN capture in tmux session
 function capture_can() {
-  local port=$1
   local TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
   local FILENAME="${TIMESTAMP}.cantrace"
-  
-  echo "Starting CAN capture at port $port..."
-  
-  run_ssh "$port" << EOF
+
+  echo "Starting CAN capture for DSN $DSN..."
+
+  run_ssh << EOF
     tmux kill-server 2>/dev/null
     tmux new-session -d -s cantrace "ip netns exec vehicle-bus candump -L can0 > /opt/data/${FILENAME}"
     tmux ls 2>/dev/null
@@ -115,9 +166,8 @@ EOF
 
 # Check CAN capture status
 function check_status() {
-  local port=$1
-  echo "Checking CAN capture status at port $port..."
-  run_ssh "$port" << 'EOF'
+  echo "Checking CAN capture status for DSN $DSN..."
+  run_ssh << 'EOF'
     echo "Active tmux sessions:"
     tmux ls 2>/dev/null || echo "No active tmux sessions"
     echo "
@@ -128,12 +178,11 @@ EOF
 
 # Stop capture and clean files
 function stop_capture() {
-  local port=$1
-  echo "Stopping CAN capture and cleaning files on device at port $port..."
-  run_ssh "$port" << 'EOF'
+  echo "Stopping CAN capture and cleaning files for DSN $DSN..."
+  run_ssh << 'EOF'
     echo "Stopping tmux sessions:"
     tmux kill-server 2>/dev/null && echo "Tmux sessions terminated" || echo "No active tmux sessions"
-    
+
     echo "Removing cantrace files:"
     COUNT=$(ls -1 /opt/data/*.cantrace 2>/dev/null | wc -l)
     if [ $COUNT -gt 0 ]; then
@@ -146,7 +195,7 @@ EOF
 }
 
 # Menu
-echo "Selected ports: ${PORTS[*]}"
+echo "Connected to DSN: $DSN (${IP}:${PORT})"
 echo "Select an option:"
 echo "  1) Connect to shell"
 echo "  2) Start CAN capture"
@@ -159,34 +208,19 @@ read -rp "Option: " choice
 
 case "$choice" in
   1)
-    for port in "${PORTS[@]}"; do
-      connect_shell "$port"
-      echo "-----------------------------------"
-    done
+    connect_shell
     ;;
   2)
-    for port in "${PORTS[@]}"; do
-      capture_can "$port"
-      echo "-----------------------------------"
-    done
+    capture_can
     ;;
   3)
-    for port in "${PORTS[@]}"; do
-      get_files "$port"
-      echo "-----------------------------------"
-    done
+    get_files
     ;;
   4)
-    for port in "${PORTS[@]}"; do
-      check_status "$port"
-      echo "-----------------------------------"
-    done
+    check_status
     ;;
   5)
-    for port in "${PORTS[@]}"; do
-      stop_capture "$port"
-      echo "-----------------------------------"
-    done
+    stop_capture
     ;;
   q|Q)
     echo "Exiting."
