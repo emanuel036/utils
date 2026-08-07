@@ -39,7 +39,7 @@ Auto-configures `can0` if needed
 
 ### remote-grizzly
 SSH tool for Grizzly devices with menu-driven shell and CAN capture controls  
-Usage: `remote-grizzly <port1> [port2 ...]`  
+Usage: `remote-grizzly <dsn> [dsn...]`  
 Complete environment setup available in [Remote access to Grizzly](https://pltsci.atlassian.net/wiki/spaces/VP1/pages/4520444299/Remote+access+to+Grizzly)
 
 **Available actions:**

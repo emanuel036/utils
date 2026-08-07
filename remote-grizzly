@@ -2,231 +2,259 @@
 
 # SSH connection to Grizzly devices via SDP DSN resolution
 
-function usage()
-{
-	echo "Usage: remote-grizzly <dsn>"
-	echo "    dsn: The DSN of the Grizzly device to connect to"
-	echo
-	echo "This script resolves the DSN via SDP and opens an SSH connection to the device."
-	echo
-	exit 1
-}
-
-if [ -z "$1" ]; then
-	usage
-fi
-
-DSN=$1
-
 USER=epereir
 JUMP_BOX="jumpbox.fleethealth.io"
 
 PCG_KEY="${HOME}/.ssh/id_rsa.pcg"
-OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa"
 ENV_KEY="${HOME}/.ssh/id_rsa"
+
+SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa"
+SSH_WARN_PATTERN="(Warning: Permanently added|Pseudo-terminal will not be allocated|stdin: is not a tty)"
 
 SDP_IP="172.23.14.14"
 MAX_CONNECT_SECONDS=60
-SDP_URL="http://${SDP_IP}:8080/session/${DSN}"
 
-# Resolve DSN to SSH port+IP via SDP
-echo "Resolving DSN $DSN via SDP..."
+function log() {
+  local stage=$1
+  shift
+  echo "[${stage}] $*"
+}
 
-POLL_DONE=0
+function usage() {
+  echo "Usage: remote-grizzly <dsn> [dsn...]"
+  echo "    dsn: The DSN of the Grizzly device to connect to"
+  echo
+  echo "This script resolves the DSN via SDP and opens an SSH connection to the device."
+  echo
+  exit 1
+}
 
-GET_RESP=$(ssh $OPTS -i $ENV_KEY ${USER}@$JUMP_BOX "curl -s -X GET $SDP_URL -w \"\n\tResponse code: %{http_code}\"")
-if [[ "$GET_RESP" == *"404" ]]; then
-    echo "Initiating SDP connection..."
-    PUT_RESP=$(ssh $OPTS -i $ENV_KEY ${USER}@$JUMP_BOX "curl -s -X PUT $SDP_URL -w \"\n\tResponse code: %{http_code}\"")
-    if [[ "$PUT_RESP" != *"200" ]] && [[ "$PUT_RESP" != *"202" ]]; then
-        echo "Failed to initiate SDP session: $PUT_RESP"
-        exit 1
+function show_menu() {
+  echo
+  echo "Select an option:"
+  echo "  1) Connect to shell"
+  echo "  2) Start CAN capture"
+  echo "  3) Get cantrace files"
+  echo "  4) Check capture status"
+  echo "  5) Stop capture and clean files"
+  echo "  q) Exit"
+  echo
+}
+
+function resolve_sdp() {
+  local dsn=$1
+  local poll_done=0
+  local sdp_url="http://${SDP_IP}:8080/session/${dsn}"
+  local response
+  local http_code
+  local body
+
+  log "resolve" "Resolvendo dispositivo ${dsn}..."
+
+  response=$(ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s -X GET '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
+  if (( $? != 0 )); then
+    log "error" "Não foi possível contactar o SDP para ${dsn}"
+    exit 1
+  fi
+
+  http_code="${response: -3}"
+  body="${response:0:${#response}-3}"
+
+  if [[ "${http_code}" == "404" ]]; then
+    response=$(ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s -X PUT '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
+    if (( $? != 0 )); then
+      log "error" "Não foi possível contactar o SDP para ${dsn}"
+      exit 1
     fi
-else
-    if [[ "$GET_RESP" == *"200" ]]; then
-        echo "Established SDP session found"
-        POLL_DONE=1
-    elif [[ "$GET_RESP" == *"304" ]]; then
-        echo "Pending SDP session found"
-    else
-        POLL_DONE=1
+    http_code="${response: -3}"
+    if [[ "${http_code}" != "200" && "${http_code}" != "202" ]]; then
+      log "error" "Não foi possível iniciar a sessão para ${dsn}"
+      exit 1
     fi
-fi
+  elif [[ "${http_code}" == "200" ]]; then
+    poll_done=1
+  elif [[ "${http_code}" == "304" ]]; then
+    : # pending, will poll
+  else
+    poll_done=1
+  fi
 
-if (( POLL_DONE == 0 )); then
-    echo -n "Polling for SDP connection..."
+  if (( poll_done == 0 )); then
     for ((i = 0; i < MAX_CONNECT_SECONDS; ++i)); do
-        GET_RESP=$(ssh $OPTS -i $ENV_KEY ${USER}@$JUMP_BOX "curl -s -X GET $SDP_URL -w \"\n\tResponse code: %{http_code}\"")
-        if [[ "$GET_RESP" != *"304" ]]; then
-            POLL_DONE=1
-            break
-        fi
-        sleep 1
-        echo -n "."
+      response=$(ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s -X GET '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
+      if (( $? != 0 )); then
+        log "error" "Não foi possível contactar o SDP para ${dsn}"
+        exit 1
+      fi
+      http_code="${response: -3}"
+      if [[ "${http_code}" != "304" ]]; then
+        poll_done=1
+        break
+      fi
+      if (( i >= 10 )); then
+        printf "\r[resolve] Conectando a %s... (%ss)" "${dsn}" "${i}"
+      fi
+      sleep 1
     done
-    echo
-fi
+    (( i >= 10 )) && echo
+  fi
 
-if (( POLL_DONE != 1 )); then
-    echo "Failed to connect to DSN $DSN within $MAX_CONNECT_SECONDS seconds"
+  if (( poll_done != 1 )); then
+    log "error" "Não foi possível conectar ${dsn} dentro de ${MAX_CONNECT_SECONDS}s"
     exit 1
-fi
-if [[ "$GET_RESP" != *"200" ]]; then
-    echo "SDP session query failed: $GET_RESP"
+  fi
+
+  if [[ "${http_code}" != "200" ]]; then
+    log "error" "Não foi possível obter dados de conexão para ${dsn}"
     exit 1
-fi
-if [[ "$GET_RESP" =~ \"local\":22,\"remote\":([0-9]+).*\"originatingHostIp\":\"([0-9.]+)\".*\"endTime\":\"([0-9T:Z.-]+)\" ]]; then
+  fi
+
+  if [[ "$body" =~ \"local\":22,\"remote\":([0-9]+).*\"originatingHostIp\":\"([0-9.]+)\".*\"endTime\":\"([0-9T:Z.-]+)\" ]]; then
     PORT=${BASH_REMATCH[1]}
     IP=${BASH_REMATCH[2]}
-    END_TIME=${BASH_REMATCH[3]}
-else
-    echo "Failed to parse SDP response: $GET_RESP"
+    local end_time=${BASH_REMATCH[3]}
+  else
+    log "error" "Resposta SDP inesperada para ${dsn}"
     exit 1
-fi
+  fi
 
-echo "Resolved DSN $DSN to ${IP}:${PORT} (session ends at ${END_TIME})"
+  log "resolve" "Conectado: ${IP}:${PORT} (sessão até ${end_time})"
+}
 
-# Helper function to run SSH with warning filtering
 function run_ssh() {
-  local temp_err=$(mktemp)
-  local temp_out=$(mktemp)
+  local temp_err
+  local temp_out
+  temp_err=$(mktemp)
+  temp_out=$(mktemp)
 
-  timeout 30s ssh $OPTS -o ProxyCommand="ssh -W %h:%p $OPTS -i $ENV_KEY ${USER}@$IP" -p $PORT -i $PCG_KEY root@localhost "$@" > "$temp_out" 2> "$temp_err"
+  timeout 30s ssh ${SSH_OPTS} -o ProxyCommand="ssh -W %h:%p ${SSH_OPTS} -i ${ENV_KEY} ${USER}@${IP}" -p "${PORT}" -i "${PCG_KEY}" root@localhost "$@" > "${temp_out}" 2> "${temp_err}"
   local ret=$?
 
-  [ -s "$temp_out" ] && cat "$temp_out"
+  [ -s "${temp_out}" ] && cat "${temp_out}"
 
-  if [ $ret -ne 0 ]; then
-    if [ $ret -eq 124 ]; then
-      echo "Connection timed out after 30 seconds."
-    elif grep -q "Connection refused" "$temp_err"; then
-      echo "Connection refused"
+  if (( ret != 0 )); then
+    if (( ret == 124 )); then
+      log "error" "Tempo de conexão esgotado após 30s"
+    elif grep -q "Connection refused" "${temp_err}"; then
+      log "error" "Conexão recusada"
     else
-      grep -v -E "(Warning: Permanently added|Pseudo-terminal will not be allocated|stdin: is not a tty)" "$temp_err" >&2
+      grep -v -E "${SSH_WARN_PATTERN}" "${temp_err}" >&2
     fi
   fi
 
-  rm -f "$temp_err" "$temp_out"
-  return $ret
+  rm -f "${temp_err}" "${temp_out}"
+  return ${ret}
 }
 
-# Helper function to run SCP
 function run_scp() {
   local src=$1
   local dest=$2
 
-  scp -O $OPTS -o ProxyCommand="ssh -W %h:%p $OPTS -i $ENV_KEY ${USER}@$IP" -P $PORT -i $PCG_KEY \
-    $src $dest
+  scp -O ${SSH_OPTS} -o ProxyCommand="ssh -W %h:%p ${SSH_OPTS} -i ${ENV_KEY} ${USER}@${IP}" -P "${PORT}" -i "${PCG_KEY}" \
+    "${src}" "${dest}" 2> >(grep -v -E "${SSH_WARN_PATTERN}" >&2)
   return $?
 }
 
-# Connect to remote shell via SSH
 function connect_shell() {
-  echo "Connecting to Grizzly DSN $DSN at ${IP}:${PORT}..."
-  ssh $OPTS -t -o ProxyCommand="ssh -W %h:%p $OPTS -i $ENV_KEY ${USER}@$IP" -p $PORT -i $PCG_KEY root@localhost
+  log "connect" "Abrindo shell para ${DSN}..."
+  ssh ${SSH_OPTS} -t -o ProxyCommand="ssh -W %h:%p ${SSH_OPTS} -i ${ENV_KEY} ${USER}@${IP}" -p "${PORT}" -i "${PCG_KEY}" root@localhost \
+    2> >(grep -v -E "${SSH_WARN_PATTERN}" >&2)
   local ret=$?
-
-  if [ $ret -ne 0 ]; then
-    echo "Connection failed with code $ret"
+  if (( ret != 0 )); then
+    log "error" "Falha na conexão (código ${ret})"
   fi
-  return $ret
+  return ${ret}
 }
 
-# Get all .cantrace files from /opt/data
 function get_files() {
-  local REMOTE_DIR="/opt/data"
-  local PATTERN="*.cantrace"
+  local remote_dir="/opt/data"
+  local pattern="*.cantrace"
 
-  echo "Getting cantrace files for DSN $DSN..."
-  run_scp "root@localhost:${REMOTE_DIR}/${PATTERN}" "$(pwd)/"
+  log "get" "Baixando cantrace de ${DSN}..."
+  run_scp "root@localhost:${remote_dir}/${pattern}" "$(pwd)/"
 
-  echo "Cleaning remote files and stopping tmux session..."
+  log "cleanup" "Limpando arquivos remotos..."
   run_ssh << 'EOF'
     tmux kill-server 2>/dev/null
     rm -f /opt/data/*.cantrace 2>/dev/null
-    echo "Cleanup completed."
 EOF
 }
 
-# Start CAN capture in tmux session
 function capture_can() {
-  local TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-  local FILENAME="${TIMESTAMP}.cantrace"
+  local timestamp
+  timestamp=$(date +"%Y%m%d_%H%M%S")
+  local filename="${timestamp}.cantrace"
 
-  echo "Starting CAN capture for DSN $DSN..."
+  log "capture" "Iniciando captura CAN em ${DSN}..."
 
   run_ssh << EOF
     tmux kill-server 2>/dev/null
-    tmux new-session -d -s cantrace "ip netns exec vehicle-bus candump -L can0 > /opt/data/${FILENAME}"
+    tmux new-session -d -s cantrace "ip netns exec vehicle-bus candump -L can0 > /opt/data/${filename}"
     tmux ls 2>/dev/null
     sleep 1
     ls -lh /opt/data/*.cantrace 2>/dev/null | awk '{print \$5, \$6, \$7, \$8, \$9}'
 EOF
 }
 
-# Check CAN capture status
 function check_status() {
-  echo "Checking CAN capture status for DSN $DSN..."
+  log "status" "Verificando sessão de captura em ${DSN}..."
   run_ssh << 'EOF'
-    echo "Active tmux sessions:"
-    tmux ls 2>/dev/null || echo "No active tmux sessions"
-    echo "
-Cantrace files:"
-    ls -lh /opt/data/*.cantrace 2>/dev/null | awk '{print $5, $6, $7, $8, $9}' || echo "No cantrace files found"
+    echo "Sessões ativas:"
+    tmux ls 2>/dev/null || echo "Nenhuma sessão ativa"
+    echo
+    echo "Arquivos cantrace:"
+    ls -lh /opt/data/*.cantrace 2>/dev/null | awk '{print $5, $6, $7, $8, $9}' || echo "Nenhum arquivo cantrace"
 EOF
 }
 
-# Stop capture and clean files
 function stop_capture() {
-  echo "Stopping CAN capture and cleaning files for DSN $DSN..."
+  log "cleanup" "Parando captura e limpando arquivos em ${DSN}..."
   run_ssh << 'EOF'
-    echo "Stopping tmux sessions:"
-    tmux kill-server 2>/dev/null && echo "Tmux sessions terminated" || echo "No active tmux sessions"
-
-    echo "Removing cantrace files:"
+    tmux kill-server 2>/dev/null
     COUNT=$(ls -1 /opt/data/*.cantrace 2>/dev/null | wc -l)
     if [ $COUNT -gt 0 ]; then
       rm -f /opt/data/*.cantrace 2>/dev/null
-      echo "$COUNT file(s) removed"
+      echo "$COUNT arquivo(s) removido(s)"
     else
-      echo "No cantrace files found"
+      echo "Nenhum arquivo cantrace encontrado"
     fi
 EOF
 }
 
-# Menu
-echo "Connected to DSN: $DSN (${IP}:${PORT})"
-echo "Select an option:"
-echo "  1) Connect to shell"
-echo "  2) Start CAN capture"
-echo "  3) Get cantrace files"
-echo "  4) Check capture status"
-echo "  5) Stop capture and clean files"
-echo "  q) Exit"
-echo
+function execute_action() {
+  local choice=$1
+  local dsn=$2
+  case "${choice}" in
+    1) connect_shell ;;
+    2) capture_can ;;
+    3) get_files ;;
+    4) check_status ;;
+    5) stop_capture ;;
+  esac
+}
+
+if [ -z "$1" ]; then
+  usage
+fi
+
+show_menu
 read -rp "Option: " choice
 
-case "$choice" in
-  1)
-    connect_shell
-    ;;
-  2)
-    capture_can
-    ;;
-  3)
-    get_files
-    ;;
-  4)
-    check_status
-    ;;
-  5)
-    stop_capture
-    ;;
-  q|Q)
-    echo "Exiting."
-    ;;
+case "${choice}" in
+  1|2|3|4|5|q|Q) ;;
   *)
     echo "Invalid option."
     exit 1
     ;;
 esac
+
+if [[ "${choice}" == "q" || "${choice}" == "Q" ]]; then
+  echo "Exiting."
+  exit 0
+fi
+
+for dsn in "$@"; do
+  DSN=${dsn}
+  resolve_sdp "${dsn}"
+  execute_action "${choice}" "${dsn}"
+done
