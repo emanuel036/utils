@@ -1,88 +1,830 @@
 #!/usr/bin/env python3
+"""Telnet client for the MDVR: auto-reconnect, persistent history, frozen-terminal recovery.
 
-import sys
+Usage: ./mdvr.sh [--wifi]
+
+    --wifi   connect over wifi (192.168.240.1) instead of the default USB/ethernet IP
+
+Keys:
+    Ctrl-\\   quit the script (works even while the device is frozen)
+    Ctrl-R   fuzzy-search the history with fzf, then type the chosen command at the prompt
+    Ctrl-L   clear the local screen and redraw the prompt
+    Ctrl-C   passed through to the device, as usual
+"""
+
+import atexit
+import ctypes
+import fcntl
+import os
+import re
+import secrets
+import shutil
+import signal
 import socket
-import time
+import struct
+import subprocess
+import sys
+import termios
 import threading
+import time
+
 import pexpect
-from rich.console import Console
 
-console = Console(no_color=True, highlight=False)
+# --- Device ----------------------------------------------------------------------------------
+HOST = "192.168.1.100"
+HOST_WIFI = "192.168.240.1"
+USER = "root"
+PASS = "RMSoft1107"
 
-HOSTNAME_ETHERNET = "192.168.1.100"
-HOSTNAME_WIFI = "192.168.240.1"
-USERNAME = "root"
-PASSWORD = "RMSoft1107"
+# --- Paths -----------------------------------------------------------------------------------
+# The rootfs is a read-only squashfs and /tmp is tmpfs (wiped on boot); this is an ext4
+# partition that survives both a reboot and a power loss.
+DEV_HISTORY = "/var/mnt/emmc/freq_rw/.mdvr_history"
+# The working directory lives on tmpfs on purpose: it restores the folder after a dropped
+# connection, but starts clean after a reboot, and it does not wear the flash.
+DEV_CWD = "/tmp/.mdvr_cwd"
+HOST_HISTORY = os.path.expanduser("~/.mdvr_history")
+
+# --- Tuning ----------------------------------------------------------------------------------
+MAX_HISTORY = 2000  # lines kept on the host and on the device
+PUSH_LINES = 50  # most lines per chunk when pushing the history
+PUSH_BYTES = 1500  # most bytes per chunk (the device terminal input buffer)
+PING_INTERVAL = 2.0  # seconds between watchdog pings
+PING_FAILURES = 3  # consecutive failures before confirming over TCP
+ESCAPE = "\x1c"  # Ctrl-\ quits the script
+FZF_KEY = b"\x12"  # Ctrl-R opens the history search
+CLEAR_KEY = b"\x0c"  # Ctrl-L clears the local screen
+LOGIN_TIMEOUT = 25
+
+# --- Output ----------------------------------------------------------------------------------
+# Nerd Font glyphs, one block so any of them can be swapped without hunting through the file.
+# No ANSI colour is used anywhere in the script's own output; the only escapes left are cursor
+# control (\r and \033[K), needed to animate and erase the spinner line.
+ICON_OK = ""  # nf-fa-check
+ICON_LINK = ""  # nf-fa-link
+ICON_UNPLUG = ""  # nf-fa-plug
+ICON_CLOSED = ""  # nf-fa-chain_broken
+ICON_WARN = ""  # nf-fa-warning
+ICON_ERROR = ""  # nf-fa-times
+ICON_EXIT = ""  # nf-fa-power_off
+
+SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SPINNER_INTERVAL = 0.08
+
+# Habits carried over from the host zsh, applied to the device bash after the exec. They go as
+# commands rather than through an --rcfile, so no extra file is left on the device and nothing
+# has to be kept in sync; every line starts with a space, so HISTCONTROL=ignorespace keeps all
+# of it out of the user's history.
+SHELL_TWEAKS = (
+    (
+        # The arrows now search by the prefix already typed instead of just walking back in
+        # time -- the closest readline gets to zsh-autosuggestions.
+        r"""bind '"\e[A": history-search-backward'""",
+        r"""bind '"\e[B": history-search-forward'""",
+        r"""bind '"\eOA": history-search-backward'""",  # application cursor mode
+        r"""bind '"\eOB": history-search-forward'""",
+        r"""bind 'set completion-ignore-case on'""",
+        r"""bind 'set show-all-if-ambiguous on'""",
+        # /opt/data is a symlink; without this, completing it takes two tabs before the
+        # trailing / shows up, since readline can't tell it's a directory without resolving it.
+        r"""bind 'set mark-symlinked-directories on'""",
+    ),
+    (
+        # autocd: `/opt/data/logs` enters the folder without cd.
+        # cdspell: fixes the typo, as in `cd /opt/datalo`.
+        "shopt -s autocd cdspell checkwinsize",
+        # No alias for grep: the device ships the busybox one, which does not know --color,
+        # so colouring it would break the command outright.
+        "alias ls='ls --color=auto'",
+        "alias ll='ls -lah --color=auto'",
+        "alias la='ls -A --color=auto'",
+        "alias ..='cd ..'",
+        "alias ...='cd ../..'",
+    ),
+)
+
+PROMPT_ASH = r"~ # "  # prompt of the login shell (busybox ash)
+PROMPT_BASH = r"telnet\x1b\[0m:[^\r\n]*[#$] "  # bash prompt, after the switch
+
+# The device has no terminfo database (/usr/share/terminfo, /etc/terminfo and /lib/terminfo do
+# not exist), so readline does not know the "clear to end of line" capability and erases by
+# writing spaces up to the terminal width, redrawing the prompt after every command. That is
+# ~110 bytes per prompt and the result on screen is correct (verified by rendering the
+# session), so it stays; it is only worth knowing when reading the raw stream, where two
+# prompts show up per command.
 
 
-def check_host(hostname, port=23):
+def error(msg):
+    """Report a fatal problem on stderr, before any session exists."""
+    print(f"{ICON_ERROR} {msg}", file=sys.stderr, flush=True)
+
+
+class Spinner:
+    """A single line of progress: animates while a step runs, then becomes its result.
+
+    Only one spinner is meant to be alive at a time, and it must be stopped before anything
+    else writes to stdout -- above all before `interact()` takes over the terminal. The class
+    keeps a reference to the active instance so an abnormal exit can still clear the line.
+    """
+
+    _active = None
+
+    def __init__(self, text, stream=sys.stdout):
+        self.text = text
+        self.stream = stream
+        # Without a tty there is nothing to animate, and rewriting the same line would only
+        # produce noise in captured output, so it degrades to a single plain print.
+        self.animated = stream.isatty()
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread = None
+
+    def start(self):
+        Spinner._active = self
+        if self.animated:
+            self._thread = threading.Thread(target=self._spin, daemon=True)
+            self._thread.start()
+        else:
+            print(self.text, file=self.stream, flush=True)
+        return self
+
+    def _spin(self):
+        frame = 0
+        while not self._stop.wait(SPINNER_INTERVAL):
+            with self._lock:
+                glyph = SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]
+                self.stream.write(f"\r\033[K{glyph} {self.text}")
+                self.stream.flush()
+            frame += 1
+
+    def update(self, text):
+        """Swap the text without interrupting the animation."""
+        with self._lock:
+            self.text = text
+
+    def _halt(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
+            self._thread = None
+        if Spinner._active is self:
+            Spinner._active = None
+
+    def finish(self, icon, text):
+        """Replace the spinner with an icon and a final message that stays on screen."""
+        self._halt()
+        with self._lock:
+            if self.animated:
+                self.stream.write("\r\033[K")
+            self.stream.write(f"{icon} {text}\n")
+            self.stream.flush()
+
+    def clear(self):
+        """Erase the line, leaving nothing behind."""
+        self._halt()
+        with self._lock:
+            if self.animated:
+                self.stream.write("\r\033[K")
+                self.stream.flush()
+
+    @classmethod
+    def stop_active(cls):
+        """Safety net for paths that leave without finishing their spinner."""
+        if cls._active is not None:
+            cls._active.clear()
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *_exc):
+        self._halt()
+
+
+class NullProgress:
+    """Stand-in for a Spinner when a session runs unattended, as in the tests."""
+
+    def update(self, text):
+        pass
+
+
+NO_PROGRESS = NullProgress()
+
+
+# =============================================================================================
+# Network
+# =============================================================================================
+
+
+def ping_ok(host, timeout=1):
+    """Does it answer ICMP? Used by the watchdog: cheap, and it works during boot."""
+    return (
+        subprocess.run(
+            ["ping", "-c", "1", "-W", str(timeout), host],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
+
+
+def port_open(host, port=23, timeout=2):
+    """Does it accept a TCP connection? Confirms the ping verdict before killing a session."""
     try:
-        with socket.create_connection((hostname, port), timeout=0.5):
+        with socket.create_connection((host, port), timeout=timeout):
             return True
-    except (socket.timeout, ConnectionRefusedError, OSError):
+    except OSError:
         return False
 
 
-def wait_for_host(hostname):
-    while not check_host(hostname):
-        time.sleep(1)
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
 
 
-def watchdog(child, stop):
-    while not stop.wait(1.0):
-        if not child.isalive():
-            console.print("✗ Session closed. Reconnecting...")
+PR_SET_PDEATHSIG = 1
+
+
+def die_with_parent():
+    """Ask the kernel to kill this process if its parent dies.
+
+    Without it, an `mdvr.sh` ended abruptly (SIGHUP when the terminal closes, SIGKILL, a
+    SIGQUIT from Ctrl-\\ outside raw mode) would leave socat alive holding a telnet
+    connection -- and the busybox telnetd has few slots, so leftovers end up blocking new
+    connections.
+    """
+    try:
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+    except OSError:
+        pass  # with no usable libc, the explicit cleanup in close() is what is left
+
+
+def open_proxy(host):
+    """Start a local socat proxy with TCP keepalive towards the device.
+
+    The telnet client handles the IAC negotiation on its own while socat holds the socket with
+    keepalive, which makes a dead socket (power loss) drop in ~9s instead of hanging forever.
+
+    Returns:
+        (process, local_port)
+    """
+    port = free_port()
+    proc = subprocess.Popen(
+        [
+            "socat",
+            f"TCP-LISTEN:{port},bind=127.0.0.1,reuseaddr",
+            f"TCP:{host}:23,keepalive,keepidle=3,keepintvl=2,keepcnt=3",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        preexec_fn=die_with_parent,
+    )
+    time.sleep(0.5)
+    if proc.poll() is not None:
+        raise RuntimeError("the socat proxy did not start")
+    return proc, port
+
+
+def wait_for_device(host):
+    """Block until the device answers, reporting how long it took.
+
+    The elapsed time is kept on screen afterwards, since knowing how long the device was away
+    is the useful part. Nothing is printed when it is already up.
+
+    Returns:
+        Seconds waited, 0.0 if no wait was needed.
+    """
+    start = time.monotonic()
+    if ping_ok(host) and port_open(host):
+        return 0.0
+
+    spinner = Spinner("Waiting for device… 0s").start()
+    try:
+        while not (ping_ok(host) and port_open(host)):
+            spinner.update(f"Waiting for device… {int(time.monotonic() - start)}s")
+            time.sleep(1)
+    except BaseException:
+        spinner.clear()
+        raise
+
+    waited = time.monotonic() - start
+    spinner.finish(ICON_OK, f"Device back online after {int(waited)}s")
+    return waited
+
+
+# =============================================================================================
+# Terminal
+# =============================================================================================
+
+
+def window_size():
+    """Rows and columns of the host terminal."""
+    try:
+        empty = struct.pack("HHHH", 0, 0, 0, 0)
+        data = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, empty)
+        rows, columns = struct.unpack("HHHH", data)[:2]
+        if rows and columns:
+            return rows, columns
+    except OSError:
+        pass
+    return 24, 80
+
+
+class Terminal:
+    """Saves and restores the termios state, so the terminal never ends up unusable."""
+
+    def __init__(self):
+        self.fd = sys.stdin.fileno()
+        try:
+            self.mode = termios.tcgetattr(self.fd)
+        except termios.error:
+            self.mode = None
+
+    def restore(self):
+        if self.mode is not None:
+            try:
+                termios.tcsetattr(self.fd, termios.TCSAFLUSH, self.mode)
+                return
+            except termios.error:
+                pass
+        subprocess.run(["stty", "sane"], stdin=sys.stdin, check=False)
+
+
+# =============================================================================================
+# History
+# =============================================================================================
+
+
+RE_PROBE = re.compile(r"__[BEH][0-9A-F]{8}__")
+
+
+def clean_lines(lines):
+    """Drop lines that are empty, too long, hold control characters, or carry a marker.
+
+    Dropping markers is defensive: the script's probes start with a space and bash does not
+    record them, but an older history file may still contain leftovers.
+    """
+    out = []
+    for line in lines:
+        line = line.replace("\r", "").rstrip()
+        if not line or len(line) > 500:
+            continue
+        if any(ord(c) < 32 for c in line):
+            continue
+        if RE_PROBE.search(line):
+            continue
+        out.append(line)
+    return out
+
+
+def merge(from_host, from_device):
+    """Merge both histories keeping the last occurrence of each command.
+
+    Recency is what matters for the search, and the device history is the fresher one, so it
+    comes last and decides the final order.
+    """
+    combined = from_host + from_device
+    last = {line: i for i, line in enumerate(combined)}
+    result = [line for i, line in enumerate(combined) if last[line] == i]
+    return result[-MAX_HISTORY:]
+
+
+def read_host_history():
+    try:
+        with open(HOST_HISTORY, encoding="utf-8", errors="replace") as f:
+            return clean_lines(f.readlines())
+    except FileNotFoundError:
+        return []
+
+
+def write_host_history(lines):
+    tmp = HOST_HISTORY + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, HOST_HISTORY)
+
+
+def find_fzf():
+    """Locate fzf, which is not always on PATH when installed by its official script."""
+    path = shutil.which("fzf")
+    if path:
+        return path
+    fallback = os.path.expanduser("~/.fzf/bin/fzf")
+    if os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+        return fallback
+    return None
+
+
+FZF = find_fzf()
+
+
+def pick_from_history(terminal):
+    """Open fzf over the history and return the chosen command, as bytes.
+
+    fzf runs on the host, not on the device: the MDVR has some 7 MB of free RAM and a
+    read-only rootfs, so putting a binary there does not pay off. Here the terminal is handed
+    back to cooked mode, given to fzf, and taken back into raw -- fzf uses the alternate
+    screen, which restores the prompt and the scrollback exactly as they were.
+
+    Returns b"" if the user cancels, if there is no history, or if fzf fails; in those cases
+    nothing is typed at the prompt.
+    """
+    lines = read_host_history()
+    if not lines:
+        return b""
+
+    raw_mode = None
+    try:
+        raw_mode = termios.tcgetattr(terminal.fd)
+        if terminal.mode is not None:
+            termios.tcsetattr(terminal.fd, termios.TCSANOW, terminal.mode)
+        result = subprocess.run(
+            [FZF, "--reverse", "--no-sort", "--prompt=history> "],
+            input="\n".join(reversed(lines)),  # most recent on top
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip().encode()
+    except (OSError, termios.error):
+        return b""
+    finally:
+        if raw_mode is not None:
+            try:
+                termios.tcsetattr(terminal.fd, termios.TCSANOW, raw_mode)
+            except termios.error:
+                pass
+
+
+# =============================================================================================
+# Session
+# =============================================================================================
+
+
+class Session:
+    """One connection to the device, from login to disconnection."""
+
+    def __init__(self, host):
+        self.host = host
+        self.child = None
+        self.proxy = None
+
+    # -- primitives ---------------------------------------------------------------------------
+
+    def run(self, cmd, timeout=20):
+        """Run an internal command and return only its output.
+
+        The output is fenced with random markers rather than matched against the prompt: the
+        device prompt is `~ # `, and searching for `# ` matches inside it and corrupts the
+        result. A fresh marker per call means it can never collide with the content read.
+
+        The line starts with a space on purpose: with `HISTCONTROL=ignorespace` bash does not
+        record the command, so the script's probes neither pollute the user's history nor end
+        up written inside the history file itself.
+        """
+        marker = secrets.token_hex(4).upper()
+        begin, end = f"__B{marker}__", f"__E{marker}__"
+        self.child.sendline(f" echo {begin} ; {cmd} ; echo {end}")
+        self.child.expect(rf"{begin}\r?\n(.*?){end}", timeout=timeout)
+        return self.child.match.group(1).replace("\r", "")
+
+    def connect(self, progress=NO_PROGRESS):
+        progress.update("Starting proxy…")
+        self.proxy, port = open_proxy(self.host)
+        progress.update("Logging in…")
+        self.child = pexpect.spawn(
+            "telnet",
+            ["127.0.0.1", str(port)],
+            encoding="utf-8",
+            codec_errors="replace",
+            timeout=LOGIN_TIMEOUT,
+        )
+        rows, columns = window_size()
+        self.child.setwinsize(rows, columns)
+        self.child.expect("login:")
+        self.child.sendline(USER)
+        self.child.expect("Password:")
+        self.child.sendline(PASS)
+        self.child.expect(PROMPT_ASH)
+
+    # -- preparation --------------------------------------------------------------------------
+
+    def set_window_size(self):
+        """Tell the device the size of the terminal.
+
+        The window is not negotiated over NAWS on this connection, so without this `stty size`
+        fails and `vi`, `top` and readline's line wrapping all come out corrupted.
+        """
+        rows, columns = window_size()
+        self.child.sendline(f"stty rows {rows} cols {columns}")
+        self.child.expect(PROMPT_ASH)
+
+    def sync_history(self):
+        """Merge the device history into the host one and return the result."""
+        try:
+            raw = self.run(f"cat {DEV_HISTORY} 2>/dev/null")
+        except pexpect.ExceptionPexpect:
+            return read_host_history()
+
+        from_device = clean_lines(raw.split("\n"))
+        merged = merge(read_host_history(), from_device)
+        if merged:
+            write_host_history(merged)
+
+        # Because the device history is persistent, after the first sync there is usually
+        # nothing to push and the reconnection is instant.
+        if merged != from_device:
+            self.push_history(merged)
+        return merged
+
+    def push_history(self, lines):
+        """Push the history in chunks, through a heredoc with a random marker.
+
+        Chunks are bounded by size in bytes rather than by line count, so the device terminal
+        input buffer never overflows.
+        """
+        marker = f"__H{secrets.token_hex(4).upper()}__"
+        safe = [line for line in lines if marker not in line]
+
+        chunks, current, size = [], [], 0
+        for line in safe:
+            if current and (size + len(line) > PUSH_BYTES or len(current) >= PUSH_LINES):
+                chunks.append(current)
+                current, size = [], 0
+            current.append(line)
+            size += len(line) + 1
+        if current:
+            chunks.append(current)
+
+        for i, chunk in enumerate(chunks):
+            redirect = ">" if i == 0 else ">>"
+            body = "\n".join(chunk)
+            self.child.send(f"cat {redirect} {DEV_HISTORY} <<'{marker}'\r{body}\r{marker}\r")
+            self.child.expect(PROMPT_ASH, timeout=30)
+            time.sleep(0.05)
+
+    def switch_to_bash(self):
+        """Swap the busybox ash for the device's GNU bash.
+
+        /bin/sh and /bin/ash are symlinks to bash 5.2 -- only the login shell is ash. Bash
+        brings a real readline (arrows, tab completion) and `history -a`, which writes every
+        command as it is entered so nothing is lost to a power cut. Readline's own search is
+        out of reach: Ctrl-R is intercepted on the host and handed to fzf.
+
+        Everything is exported before the exec so the preparation never enters the history.
+        """
+        environment = (
+            f"export HISTFILE={DEV_HISTORY} HISTSIZE={MAX_HISTORY}"
+            f" HISTFILESIZE={MAX_HISTORY} HISTCONTROL=ignoredups:ignorespace;"
+            f" export PROMPT_COMMAND='history -a; pwd > {DEV_CWD}';"
+            r" export PS1='\[\033[1;36m\]telnet\[\033[0m\]:\w \$ ';"
+            f' [ -f {DEV_CWD} ] && cd "$(cat {DEV_CWD})" 2>/dev/null;'
+            " exec bash --norc"
+        )
+        self.child.sendline(environment)
+        self.child.expect(PROMPT_BASH, timeout=20)
+
+    def configure_shell(self):
+        """Apply the readline, shopt and alias tweaks to the device bash."""
+        for batch in SHELL_TWEAKS:
+            self.child.sendline(" " + " ; ".join(batch))
+            self.child.expect(PROMPT_BASH, timeout=20)
+
+    def drain_buffer(self, quiet=0.4):
+        """Discard the echo of the preparation before handing the session to the user.
+
+        interact() starts by writing to stdout everything still pending. Without this, the
+        echo of the configuration commands and the prompts readline redraws (the device has no
+        terminfo) would show up as garbage the moment the session opens.
+
+        The wait lets whatever is still in flight arrive; the buffer has to be zeroed
+        separately, because matching TIMEOUT fills `before` but does not consume what was read.
+        """
+        try:
+            self.child.expect(pexpect.TIMEOUT, timeout=quiet)
+        except pexpect.ExceptionPexpect:
+            pass
+        self.child.buffer = ""
+
+    def prepare(self, progress=NO_PROGRESS):
+        self.set_window_size()
+        progress.update("Syncing history…")
+        self.sync_history()
+        self.switch_to_bash()
+        progress.update("Configuring shell…")
+        self.configure_shell()
+        self.drain_buffer()
+
+    # -- shutdown -----------------------------------------------------------------------------
+
+    def at_prompt(self, timeout=3):
+        """Are we at a bash prompt, rather than inside a `vi` or a `top`?
+
+        An empty line is the least invasive test there is: harmless at a prompt, and if a
+        full-screen application holds the terminal the prompt never answers, so the probe is
+        abandoned before injecting any text into it.
+        """
+        try:
+            self.child.sendline("")
+            self.child.expect(PROMPT_BASH, timeout=timeout)
+            return True
+        except pexpect.ExceptionPexpect:
+            return False
+
+    def pull_history(self):
+        """Pull the history on a clean exit.
+
+        If the device died, or the exit came from inside a full-screen application, nothing is
+        lost: `history -a` already wrote every command to the eMMC and the pull happens on the
+        next connection.
+        """
+        if not self.child or not self.child.isalive():
+            return
+        if not self.at_prompt():
+            return
+        try:
+            raw = self.run(f"cat {DEV_HISTORY} 2>/dev/null", timeout=10)
+        except pexpect.ExceptionPexpect:
+            return
+        from_device = clean_lines(raw.split("\n"))
+        if from_device:
+            write_host_history(merge(read_host_history(), from_device))
+
+    def close(self):
+        if self.child:
+            try:
+                self.child.close(force=True)
+            except Exception:
+                pass
+        if self.proxy and self.proxy.poll() is None:
+            self.proxy.terminate()
+            try:
+                self.proxy.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proxy.kill()
+
+
+# =============================================================================================
+# Watchdog
+# =============================================================================================
+
+
+def start_watchdog(host, child, stop):
+    """Kill the session once the device stops answering.
+
+    This is the layer that covers the hung-socket case: killing the child makes the select()
+    inside interact() see EOF and return, instead of blocking until the device comes back.
+    """
+
+    def run():
+        failures = 0
+        while not stop.wait(PING_INTERVAL):
+            if ping_ok(host):
+                failures = 0
+                continue
+            failures += 1
+            if failures < PING_FAILURES:
+                continue
+            # The device runs under heavy load and can drop isolated ICMP packets; confirming
+            # over TCP avoids tearing down a healthy session.
+            if port_open(host):
+                failures = 0
+                continue
+            try:
+                child.terminate(force=True)
+            except Exception:
+                pass
             return
 
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
 
-def connect(hostname):
-    child = pexpect.spawn("telnet", [hostname], encoding="utf-8", timeout=5)
-    child.expect("login:")
-    child.sendline(USERNAME)
-    child.expect("Password:")
-    child.sendline(PASSWORD)
-    return child
+
+# =============================================================================================
+# Main
+# =============================================================================================
+
+
+def check_dependencies():
+    missing = [p for p in ("socat", "telnet", "ping") if shutil.which(p) is None]
+    if missing:
+        error(f"Missing required programs: {', '.join(missing)}")
+        error("Install with: sudo apt install socat telnet iputils-ping")
+        sys.exit(1)
 
 
 def main():
-    if len(sys.argv) > 1:
-        option = sys.argv[1]
-    else:
-        print("Choose an option:\n1) ethernet\n2) wifi")
-        try:
-            option = input("→ ")
-        except (KeyboardInterrupt, EOFError):
-            print("\n✗ Cancelled.")
-            sys.exit(0)
-
-    if option == "1":
-        hostname, label = HOSTNAME_ETHERNET, "ethernet"
-    elif option == "2":
-        hostname, label = HOSTNAME_WIFI, "wifi"
-    else:
-        print("⚠ Invalid option.")
+    args = sys.argv[1:]
+    if any(a in ("-h", "--help") for a in args):
+        print(__doc__)
+        return
+    host = HOST_WIFI if "--wifi" in args else HOST
+    if not sys.stdin.isatty():
+        error("This must run in an interactive terminal")
         sys.exit(1)
 
-    reconnecting = False
-    while True:
-        stop_event = threading.Event()
-        try:
-            if reconnecting:
-                wait_for_host(hostname)
-            child = connect(hostname)
-            console.print(f"✓ {'Reconnected' if reconnecting else f'Connected via {label}'}")
-            reconnecting = False
-            t = threading.Thread(target=watchdog, args=(child, stop_event), daemon=True)
-            t.start()
-            child.interact()
-        except KeyboardInterrupt:
-            console.print("\n✗ Session terminated.")
-            sys.exit(0)
-        except Exception:
-            pass
-        finally:
-            stop_event.set()
-        reconnecting = True
+    check_dependencies()
+    terminal = Terminal()
+    atexit.register(terminal.restore)
+
+    attempt = 0
+
+    try:
+        while True:
+            wait_for_device(host)
+
+            session = Session(host)
+            stop = threading.Event()
+            user_quit = {"yes": False}
+
+            progress = Spinner("Connecting…").start()
+            try:
+                session.connect(progress)
+                session.prepare(progress)
+            except (pexpect.ExceptionPexpect, RuntimeError, OSError) as exc:
+                session.close()
+                progress.finish(
+                    ICON_WARN, f"Connection failed ({type(exc).__name__}) — retrying…"
+                )
+                time.sleep(2)
+                continue
+
+            if attempt == 0:
+                keys = "Ctrl-\\ quit" + ("  ·  Ctrl-R history" if FZF else "")
+                progress.finish(ICON_LINK, f"Connected to {host}   ({keys})")
+            else:
+                progress.finish(ICON_LINK, f"Reconnected (attempt {attempt})")
+
+            def input_filter(data):
+                if ESCAPE.encode() in data:
+                    user_quit["yes"] = True
+                    return data
+                # Swallow Ctrl-R and hand back the chosen command in its place, which interact
+                # writes to the device as if it had been typed. With no fzf the key travels on
+                # to the device and lands on the native bash incremental search.
+                if FZF and FZF_KEY in data:
+                    before, _, after = data.partition(FZF_KEY)
+                    return before + pick_from_history(terminal) + after
+                # Cleared locally rather than left to the device: readline's own clear-screen
+                # relies on a terminfo capability the device does not have (see the note on
+                # PROMPT_BASH above), so it does not redraw correctly there.
+                if CLEAR_KEY in data:
+                    before, _, after = data.partition(CLEAR_KEY)
+                    sys.stdout.write("\033[H\033[2J")
+                    sys.stdout.flush()
+                    return before + b"\r" + after
+                return data
+
+            # Keeps the local pty consistent on resize. The device size is fixed at connection
+            # time: injecting `stty` mid-session would type into an open vi or top.
+            def on_resize(_signum, _frame):
+                try:
+                    rows, columns = window_size()
+                    session.child.setwinsize(rows, columns)
+                except Exception:
+                    pass
+
+            previous = signal.signal(signal.SIGWINCH, on_resize)
+            start_watchdog(host, session.child, stop)
+
+            try:
+                session.child.send("\r")  # draws a clean prompt on entry
+                session.child.interact(escape_character=ESCAPE, input_filter=input_filter)
+            except (pexpect.ExceptionPexpect, OSError):
+                pass
+            finally:
+                stop.set()
+                signal.signal(signal.SIGWINCH, previous)
+                terminal.restore()
+
+            # The device left the cursor at the end of its prompt; this newline keeps that
+            # line intact instead of letting the spinner erase it.
+            print()
+            saving = Spinner("Saving history…").start()
+            session.pull_history()
+            alive = ping_ok(host)
+            session.close()
+
+            if user_quit["yes"]:
+                saving.finish(ICON_EXIT, "Session ended.")
+                return
+
+            if alive:
+                saving.finish(ICON_CLOSED, "Connection closed — reconnecting")
+            else:
+                saving.finish(ICON_UNPLUG, "Connection lost — device stopped responding")
+            attempt += 1
+
+    except KeyboardInterrupt:
+        Spinner.stop_active()
+        print()
+        print(f"{ICON_EXIT} Session ended.")
+    finally:
+        Spinner.stop_active()
+        terminal.restore()
 
 
 if __name__ == "__main__":
