@@ -1,3 +1,8 @@
 #! /bin/bash
-sudo ip link set can0 up type can bitrate 500000 loopback on
+# The controller mode can only be changed while the link is down, so always cycle it.
+# "loopback off" must be explicit: omitting the flag keeps whatever mode was set before.
+# In loopback the controller ignores CANRX and disables ACK-error detection, so the
+# adapter goes deaf and every frame candump shows is just our own echo.
+sudo ip link set can0 down
+sudo ip link set can0 up type can bitrate 250000 loopback off
 sudo ip link set can0 txqueuelen 1000

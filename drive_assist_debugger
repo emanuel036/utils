@@ -206,9 +206,10 @@ class CANVideoControl:
                                    capture_output=True, text=True)
             if result.returncode == 0 and "UP" not in result.stdout:
                 self.log_message(f"{self.can_interface} is not UP, running canup...")
-                subprocess.run(["sudo", "ip", "link", "set", self.can_interface, "up", 
-                              "type", "can", "bitrate", "500000", "loopback", "on"], check=True)
-                subprocess.run(["sudo", "ifconfig", self.can_interface, "txqueuelen", "0"], check=True)
+                subprocess.run(["sudo", "ip", "link", "set", self.can_interface, "up",
+                              "type", "can", "bitrate", "250000", "loopback", "off"], check=True)
+                subprocess.run(["sudo", "ip", "link", "set", self.can_interface,
+                              "txqueuelen", "1000"], check=True)
                 self.log_message(f"{self.can_interface} configured successfully")
             
             self.can_bus = can.interface.Bus(channel=self.can_interface, interface='socketcan')
