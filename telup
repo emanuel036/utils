@@ -83,6 +83,10 @@ SHELL_TWEAKS = (
         r"""bind '"\e[B": history-search-forward'""",
         r"""bind '"\eOA": history-search-backward'""",  # application cursor mode
         r"""bind '"\eOB": history-search-forward'""",
+        # Same story as the arrows: with no terminfo, readline never learns the Delete key's
+        # escape sequence, so it falls through unbound while Backspace (a plain \x7f) keeps
+        # working out of the box.
+        r"""bind '"\e[3~": delete-char'""",
         r"""bind 'set completion-ignore-case on'""",
         r"""bind 'set show-all-if-ambiguous on'""",
         # /opt/data is a symlink; without this, completing it takes two tabs before the
@@ -302,8 +306,16 @@ def wait_for_device(host):
 
     spinner = Spinner("Waiting for device… 0s").start()
     try:
-        while not (ping_ok(host) and port_open(host)):
-            spinner.update(f"Waiting for device… {int(time.monotonic() - start)}s")
+        while True:
+            alive = ping_ok(host)
+            reachable = alive and port_open(host)
+            if reachable:
+                break
+            elapsed = int(time.monotonic() - start)
+            # Told apart on purpose: a device that pings but won't open port 23 points at
+            # telnetd (busy or slow to free its one slot), not at the device being down.
+            status = "no ping" if not alive else "port 23 closed"
+            spinner.update(f"Waiting for device… {elapsed}s ({status})")
             time.sleep(1)
     except BaseException:
         spinner.clear()
@@ -729,6 +741,13 @@ def main():
     check_dependencies()
     terminal = Terminal()
     atexit.register(terminal.restore)
+
+    # Ctrl-Z stops the whole process group (python, telnet, socat) without killing it: the
+    # proxy's TCP connection to the device is left ESTABLISHED and idle, and the busybox
+    # telnetd -- which has no idle timeout and only one connection slot -- keeps it reserved
+    # indefinitely. A forgotten suspended session then blocks every future connection attempt
+    # even though the device itself is up. Ctrl-\\ is the documented way to quit.
+    signal.signal(signal.SIGTSTP, signal.SIG_IGN)
 
     attempt = 0
 
