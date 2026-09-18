@@ -371,9 +371,29 @@ class Terminal:
 
 RE_PROBE = re.compile(r"__[BEH][0-9A-F]{8}__")
 
+# Bash stores a command typed across several physical lines as one history entry with
+# embedded newlines. Splitting the raw history file on "\n" (see clean_lines) then breaks
+# that single entry into separate fragments -- these patterns catch the tell-tale shape of
+# such a fragment so it can be dropped instead of showing up broken in the history.
+RE_HEREDOC = re.compile(r"<<-?\s*['\"]?\w")  # a heredoc opened but not closed on the line
+RE_CONTINUATION = re.compile(r"(\\|\|\||&&|\|)\s*$")  # trailing line-continuation operator
+RE_BARE_KEYWORD = re.compile(r"^\s*(do|then|else|elif|fi|done|esac|[{}])\s*;?\s*$")
+
+
+def is_fragment(line):
+    """Does this line look like a piece of a multi-line command rather than a whole one?"""
+    if RE_HEREDOC.search(line) or RE_CONTINUATION.search(line) or RE_BARE_KEYWORD.match(line):
+        return True
+    unescaped = re.sub(r"\\.", "", line)
+    return unescaped.count("'") % 2 == 1 or unescaped.count('"') % 2 == 1
+
 
 def clean_lines(lines):
     """Drop lines that are empty, too long, hold control characters, or carry a marker.
+
+    Also drops lines that look like fragments of a multi-line command (see is_fragment):
+    those show up mangled in the history and can't be replayed as-is, so it is safer to
+    lose that one entry than to keep a broken one.
 
     Dropping markers is defensive: the script's probes start with a space and bash does not
     record them, but an older history file may still contain leftovers.
@@ -386,6 +406,8 @@ def clean_lines(lines):
         if any(ord(c) < 32 for c in line):
             continue
         if RE_PROBE.search(line):
+            continue
+        if is_fragment(line):
             continue
         out.append(line)
     return out
