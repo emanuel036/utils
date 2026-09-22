@@ -182,23 +182,48 @@ function connect_shell() {
 function get_files() {
   local remote_dir="/opt/data"
   local pattern="*.cantrace"
-  local before after downloaded
+  local remote_listing name size verified=() skipped=0 downloaded=0
 
-  before=$(ls -1 ./*.cantrace 2>/dev/null | wc -l)
+  remote_listing=$(run_ssh << EOF
+    for f in ${remote_dir}/${pattern}; do
+      [ -e "\${f}" ] && stat -c '%s %n' "\${f}"
+    done
+EOF
+)
+  if [ -z "${remote_listing}" ]; then
+    log_info "No cantrace files found on ${DSN}"
+    return 0
+  fi
+
   log_info "Downloading cantrace files from ${DSN}:${remote_dir}..."
   if ! run_scp "root@localhost:${remote_dir}/${pattern}" "$(pwd)/"; then
     log_error "scp from ${DSN} failed"
     return 1
   fi
-  after=$(ls -1 ./*.cantrace 2>/dev/null | wc -l)
-  downloaded=$(( after - before ))
-  log_info "Downloaded ${downloaded} file(s) from ${DSN}"
 
-  log_info "Removing remote cantrace files on ${DSN}..."
-  run_ssh << 'EOF'
-    tmux kill-server 2>/dev/null
-    rm -f /opt/data/*.cantrace 2>/dev/null
-EOF
+  while read -r size name; do
+    [ -z "${name}" ] && continue
+    local local_size local_file
+    local_file="$(pwd)/$(basename "${name}")"
+    local_size=$(stat -c%s "${local_file}" 2>/dev/null || echo -1)
+    if [ "${local_size}" = "${size}" ]; then
+      verified+=("${name}")
+      (( downloaded++ ))
+    else
+      log_error "Incomplete download for $(basename "${name}") (remote=${size} local=${local_size}), keeping it on ${DSN}"
+      (( skipped++ ))
+    fi
+  done <<< "${remote_listing}"
+
+  log_info "Downloaded ${downloaded} file(s) from ${DSN}, ${skipped} kept on remote (incomplete)"
+
+  if (( ${#verified[@]} == 0 )); then
+    log_info "Nothing verified to remove on ${DSN}"
+    return 0
+  fi
+
+  log_info "Removing ${#verified[@]} verified cantrace file(s) on ${DSN}..."
+  run_ssh "tmux kill-server 2>/dev/null; rm -f ${verified[*]@Q} 2>/dev/null"
 }
 
 function capture_can() {
