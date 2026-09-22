@@ -54,11 +54,11 @@ function show_menu() {
 
 function resolve_sdp() {
   local dsn=$1
-  local poll_done=0
   local sdp_url="http://${SDP_IP}:8080/session/${dsn}"
   local response
   local http_code
   local body
+  local i
 
   log_info "Resolving ${dsn} via SDP..."
 
@@ -83,55 +83,48 @@ function resolve_sdp() {
       log_error "SDP PUT for ${dsn} returned ${http_code}, session was not started"
       return 1
     fi
+    log_info "Session requested for ${dsn}, waiting for the tunnel to come up..."
+    body=""
+    http_code="304"
   elif [[ "${http_code}" == "200" ]]; then
     log_info "Existing session found for ${dsn}"
-    poll_done=1
   elif [[ "${http_code}" == "304" ]]; then
     log_info "Session for ${dsn} is still pending, polling..."
   else
     log_warn "Unexpected initial SDP status ${http_code} for ${dsn}"
-    poll_done=1
   fi
 
-  if (( poll_done == 0 )); then
-    for ((i = 0; i < MAX_CONNECT_SECONDS; ++i)); do
-      response=$(timeout "${SDP_REQUEST_TIMEOUT}s" ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s --max-time ${SDP_REQUEST_TIMEOUT} -X GET '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
-      if (( $? != 0 )); then
-        log_error "SDP GET for ${dsn} failed or timed out after ${SDP_REQUEST_TIMEOUT}s"
-        return 1
+  for ((i = 0; i < MAX_CONNECT_SECONDS; ++i)); do
+    if [[ "${http_code}" == "200" ]]; then
+      if [[ "$body" =~ \"local\":22,\"remote\":([0-9]+).*\"originatingHostIp\":\"([0-9.]+)\" ]]; then
+        PORT=${BASH_REMATCH[1]}
+        IP=${BASH_REMATCH[2]}
+        log_info "Resolved ${dsn} -> ${IP}:${PORT}"
+        return 0
       fi
-      http_code="${response: -3}"
-      if [[ "${http_code}" != "304" ]]; then
-        poll_done=1
-        break
-      fi
-      if (( i >= 10 )); then
-        printf "\rWaiting for %s session... (%ss)" "${dsn}" "${i}"
-      fi
-      sleep 1
-    done
-    (( i >= 10 )) && echo
-  fi
+      log_warn "SDP GET for ${dsn} returned 200 but the tunnel data isn't ready yet, retrying..."
+    elif [[ "${http_code}" != "304" ]]; then
+      log_error "SDP GET for ${dsn} returned ${http_code} instead of connection data"
+      return 1
+    fi
 
-  if (( poll_done != 1 )); then
-    log_error "Timed out waiting for ${dsn} session after ${MAX_CONNECT_SECONDS}s"
-    return 1
-  fi
+    if (( i >= 10 )); then
+      printf "\rWaiting for %s session... (%ss)" "${dsn}" "${i}"
+    fi
+    sleep 1
 
-  if [[ "${http_code}" != "200" ]]; then
-    log_error "SDP GET for ${dsn} returned ${http_code} instead of connection data"
-    return 1
-  fi
+    response=$(timeout "${SDP_REQUEST_TIMEOUT}s" ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s --max-time ${SDP_REQUEST_TIMEOUT} -X GET '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
+    if (( $? != 0 )); then
+      log_error "SDP GET for ${dsn} failed or timed out after ${SDP_REQUEST_TIMEOUT}s"
+      return 1
+    fi
+    http_code="${response: -3}"
+    body="${response:0:${#response}-3}"
+  done
+  (( i >= 10 )) && echo
 
-  if [[ "$body" =~ \"local\":22,\"remote\":([0-9]+).*\"originatingHostIp\":\"([0-9.]+)\" ]]; then
-    PORT=${BASH_REMATCH[1]}
-    IP=${BASH_REMATCH[2]}
-  else
-    log_error "SDP response body for ${dsn} is missing port or IP: ${body}"
-    return 1
-  fi
-
-  log_info "Resolved ${dsn} -> ${IP}:${PORT}"
+  log_error "Timed out waiting for ${dsn} session after ${MAX_CONNECT_SECONDS}s"
+  return 1
 }
 
 function run_ssh() {
