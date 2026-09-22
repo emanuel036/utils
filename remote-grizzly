@@ -13,11 +13,22 @@ SSH_WARN_PATTERN="(Warning: Permanently added|Pseudo-terminal will not be alloca
 
 SDP_IP="172.23.14.14"
 MAX_CONNECT_SECONDS=60
+SDP_REQUEST_TIMEOUT=30
 
-function log() {
-  local stage=$1
-  shift
-  echo "[${stage}] $*"
+function ts() {
+  date +"%H:%M:%S"
+}
+
+function log_info() {
+  echo "[$(ts)] INFO  $*"
+}
+
+function log_warn() {
+  echo "[$(ts)] WARN  $*" >&2
+}
+
+function log_error() {
+  echo "[$(ts)] ERROR $*" >&2
 }
 
 function usage() {
@@ -49,42 +60,45 @@ function resolve_sdp() {
   local http_code
   local body
 
-  log "resolve" "Resolvendo dispositivo ${dsn}..."
+  log_info "Resolving ${dsn} via SDP..."
 
-  response=$(ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s -X GET '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
+  response=$(timeout "${SDP_REQUEST_TIMEOUT}s" ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s --max-time ${SDP_REQUEST_TIMEOUT} -X GET '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
   if (( $? != 0 )); then
-    log "error" "Não foi possível contactar o SDP para ${dsn}"
-    exit 1
+    log_error "SDP GET for ${dsn} failed or timed out after ${SDP_REQUEST_TIMEOUT}s"
+    return 1
   fi
 
   http_code="${response: -3}"
   body="${response:0:${#response}-3}"
 
   if [[ "${http_code}" == "404" ]]; then
-    response=$(ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s -X PUT '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
+    log_info "No existing session for ${dsn}, requesting a new one..."
+    response=$(timeout "${SDP_REQUEST_TIMEOUT}s" ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s --max-time ${SDP_REQUEST_TIMEOUT} -X PUT '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
     if (( $? != 0 )); then
-      log "error" "Não foi possível contactar o SDP para ${dsn}"
-      exit 1
+      log_error "SDP PUT for ${dsn} failed or timed out after ${SDP_REQUEST_TIMEOUT}s"
+      return 1
     fi
     http_code="${response: -3}"
     if [[ "${http_code}" != "200" && "${http_code}" != "202" ]]; then
-      log "error" "Não foi possível iniciar a sessão para ${dsn}"
-      exit 1
+      log_error "SDP PUT for ${dsn} returned ${http_code}, session was not started"
+      return 1
     fi
   elif [[ "${http_code}" == "200" ]]; then
+    log_info "Existing session found for ${dsn}"
     poll_done=1
   elif [[ "${http_code}" == "304" ]]; then
-    : # pending, will poll
+    log_info "Session for ${dsn} is still pending, polling..."
   else
+    log_warn "Unexpected initial SDP status ${http_code} for ${dsn}"
     poll_done=1
   fi
 
   if (( poll_done == 0 )); then
     for ((i = 0; i < MAX_CONNECT_SECONDS; ++i)); do
-      response=$(ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s -X GET '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
+      response=$(timeout "${SDP_REQUEST_TIMEOUT}s" ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s --max-time ${SDP_REQUEST_TIMEOUT} -X GET '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
       if (( $? != 0 )); then
-        log "error" "Não foi possível contactar o SDP para ${dsn}"
-        exit 1
+        log_error "SDP GET for ${dsn} failed or timed out after ${SDP_REQUEST_TIMEOUT}s"
+        return 1
       fi
       http_code="${response: -3}"
       if [[ "${http_code}" != "304" ]]; then
@@ -92,7 +106,7 @@ function resolve_sdp() {
         break
       fi
       if (( i >= 10 )); then
-        printf "\r[resolve] Conectando a %s... (%ss)" "${dsn}" "${i}"
+        printf "\rWaiting for %s session... (%ss)" "${dsn}" "${i}"
       fi
       sleep 1
     done
@@ -100,25 +114,24 @@ function resolve_sdp() {
   fi
 
   if (( poll_done != 1 )); then
-    log "error" "Não foi possível conectar ${dsn} dentro de ${MAX_CONNECT_SECONDS}s"
-    exit 1
+    log_error "Timed out waiting for ${dsn} session after ${MAX_CONNECT_SECONDS}s"
+    return 1
   fi
 
   if [[ "${http_code}" != "200" ]]; then
-    log "error" "Não foi possível obter dados de conexão para ${dsn}"
-    exit 1
+    log_error "SDP GET for ${dsn} returned ${http_code} instead of connection data"
+    return 1
   fi
 
-  if [[ "$body" =~ \"local\":22,\"remote\":([0-9]+).*\"originatingHostIp\":\"([0-9.]+)\".*\"endTime\":\"([0-9T:Z.-]+)\" ]]; then
+  if [[ "$body" =~ \"local\":22,\"remote\":([0-9]+).*\"originatingHostIp\":\"([0-9.]+)\" ]]; then
     PORT=${BASH_REMATCH[1]}
     IP=${BASH_REMATCH[2]}
-    local end_time=${BASH_REMATCH[3]}
   else
-    log "error" "Resposta SDP inesperada para ${dsn}"
-    exit 1
+    log_error "SDP response body for ${dsn} is missing port or IP: ${body}"
+    return 1
   fi
 
-  log "resolve" "Conectado: ${IP}:${PORT} (sessão até ${end_time})"
+  log_info "Resolved ${dsn} -> ${IP}:${PORT}"
 }
 
 function run_ssh() {
@@ -134,11 +147,16 @@ function run_ssh() {
 
   if (( ret != 0 )); then
     if (( ret == 124 )); then
-      log "error" "Tempo de conexão esgotado após 30s"
+      log_error "SSH command on ${DSN} timed out after 30s"
     elif grep -q "Connection refused" "${temp_err}"; then
-      log "error" "Conexão recusada"
+      log_error "Connection to ${DSN} refused at ${IP}:${PORT}"
     else
-      grep -v -E "${SSH_WARN_PATTERN}" "${temp_err}" >&2
+      local filtered
+      filtered=$(grep -v -E "${SSH_WARN_PATTERN}" "${temp_err}")
+      if [[ -n "${filtered}" ]]; then
+        log_error "SSH command on ${DSN} failed (exit ${ret}):"
+        echo "${filtered}" | sed 's/^/    /' >&2
+      fi
     fi
   fi
 
@@ -156,12 +174,14 @@ function run_scp() {
 }
 
 function connect_shell() {
-  log "connect" "Abrindo shell para ${DSN}..."
+  log_info "Opening shell on ${DSN}..."
   ssh ${SSH_OPTS} -t -o ProxyCommand="ssh -W %h:%p ${SSH_OPTS} -i ${ENV_KEY} ${USER}@${IP}" -p "${PORT}" -i "${PCG_KEY}" root@localhost \
     2> >(grep -v -E "${SSH_WARN_PATTERN}" >&2)
   local ret=$?
   if (( ret != 0 )); then
-    log "error" "Falha na conexão (código ${ret})"
+    log_error "Shell session on ${DSN} ended with exit code ${ret}"
+  else
+    log_info "Shell session on ${DSN} closed"
   fi
   return ${ret}
 }
@@ -169,11 +189,19 @@ function connect_shell() {
 function get_files() {
   local remote_dir="/opt/data"
   local pattern="*.cantrace"
+  local before after downloaded
 
-  log "get" "Baixando cantrace de ${DSN}..."
-  run_scp "root@localhost:${remote_dir}/${pattern}" "$(pwd)/"
+  before=$(ls -1 ./*.cantrace 2>/dev/null | wc -l)
+  log_info "Downloading cantrace files from ${DSN}:${remote_dir}..."
+  if ! run_scp "root@localhost:${remote_dir}/${pattern}" "$(pwd)/"; then
+    log_error "scp from ${DSN} failed"
+    return 1
+  fi
+  after=$(ls -1 ./*.cantrace 2>/dev/null | wc -l)
+  downloaded=$(( after - before ))
+  log_info "Downloaded ${downloaded} file(s) from ${DSN}"
 
-  log "cleanup" "Limpando arquivos remotos..."
+  log_info "Removing remote cantrace files on ${DSN}..."
   run_ssh << 'EOF'
     tmux kill-server 2>/dev/null
     rm -f /opt/data/*.cantrace 2>/dev/null
@@ -182,41 +210,52 @@ EOF
 
 function capture_can() {
   local timestamp
+  local filename
+  local output
   timestamp=$(date +"%Y%m%d_%H%M%S")
-  local filename="${timestamp}.cantrace"
+  filename="${timestamp}.cantrace"
 
-  log "capture" "Iniciando captura CAN em ${DSN}..."
+  log_info "Starting CAN capture on ${DSN}, writing to ${filename}..."
 
-  run_ssh << EOF
+  output=$(run_ssh << EOF
     tmux kill-server 2>/dev/null
     tmux new-session -d -s cantrace "ip netns exec vehicle-bus candump -L can0 > /opt/data/${filename}"
     tmux ls 2>/dev/null
     sleep 1
     ls -lh /opt/data/*.cantrace 2>/dev/null | awk '{print \$5, \$6, \$7, \$8, \$9}'
 EOF
+)
+  echo "${output}"
+
+  if echo "${output}" | grep -q "^cantrace:"; then
+    log_info "Capture session 'cantrace' is running on ${DSN}"
+  else
+    log_error "Capture session did not start on ${DSN}"
+    return 1
+  fi
 }
 
 function check_status() {
-  log "status" "Verificando sessão de captura em ${DSN}..."
+  log_info "Checking capture status on ${DSN}..."
   run_ssh << 'EOF'
-    echo "Sessões ativas:"
-    tmux ls 2>/dev/null || echo "Nenhuma sessão ativa"
+    echo "Active sessions:"
+    tmux ls 2>/dev/null || echo "No active session"
     echo
-    echo "Arquivos cantrace:"
-    ls -lh /opt/data/*.cantrace 2>/dev/null | awk '{print $5, $6, $7, $8, $9}' || echo "Nenhum arquivo cantrace"
+    echo "Cantrace files:"
+    ls -lh /opt/data/*.cantrace 2>/dev/null | awk '{print $5, $6, $7, $8, $9}' || echo "No cantrace files"
 EOF
 }
 
 function stop_capture() {
-  log "cleanup" "Parando captura e limpando arquivos em ${DSN}..."
+  log_info "Stopping capture and cleaning up files on ${DSN}..."
   run_ssh << 'EOF'
     tmux kill-server 2>/dev/null
     COUNT=$(ls -1 /opt/data/*.cantrace 2>/dev/null | wc -l)
     if [ $COUNT -gt 0 ]; then
       rm -f /opt/data/*.cantrace 2>/dev/null
-      echo "$COUNT arquivo(s) removido(s)"
+      echo "$COUNT file(s) removed"
     else
-      echo "Nenhum arquivo cantrace encontrado"
+      echo "No cantrace files found"
     fi
 EOF
 }
@@ -253,8 +292,22 @@ if [[ "${choice}" == "q" || "${choice}" == "Q" ]]; then
   exit 0
 fi
 
+ok_count=0
+fail_count=0
+
 for dsn in "$@"; do
   DSN=${dsn}
-  resolve_sdp "${dsn}"
-  execute_action "${choice}" "${dsn}"
+  if ! resolve_sdp "${dsn}"; then
+    (( fail_count++ ))
+    continue
+  fi
+  if execute_action "${choice}" "${dsn}"; then
+    (( ok_count++ ))
+  else
+    (( fail_count++ ))
+  fi
 done
+
+if (( $# > 1 )); then
+  log_info "Summary: ${ok_count} succeeded, ${fail_count} failed"
+fi
