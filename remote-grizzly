@@ -158,11 +158,12 @@ function run_ssh() {
 }
 
 function run_scp() {
-  local src=$1
-  local dest=$2
+  local args=("$@")
+  local dest="${args[-1]}"
+  unset 'args[-1]'
 
   scp -O ${SSH_OPTS} -o ProxyCommand="ssh -W %h:%p ${SSH_OPTS} -i ${ENV_KEY} ${USER}@${IP}" -P "${PORT}" -i "${PCG_KEY}" \
-    "${src}" "${dest}" 2> >(grep -v -E "${SSH_WARN_PATTERN}" >&2)
+    "${args[@]}" "${dest}" 2> >(grep -v -E "${SSH_WARN_PATTERN}" >&2)
   return $?
 }
 
@@ -183,6 +184,7 @@ function get_files() {
   local remote_dir="/opt/data"
   local pattern="*.cantrace"
   local remote_listing name size verified=() skipped=0 downloaded=0
+  local names=() sizes=()
 
   remote_listing=$(run_ssh << EOF
     for f in ${remote_dir}/${pattern}; do
@@ -195,25 +197,67 @@ EOF
     return 0
   fi
 
-  log_info "Downloading cantrace files from ${DSN}:${remote_dir}..."
-  if ! run_scp "root@localhost:${remote_dir}/${pattern}" "$(pwd)/"; then
+  while read -r size name; do
+    [ -z "${name}" ] && continue
+    sizes+=("${size}")
+    names+=("${name}")
+  done <<< "${remote_listing}"
+
+  local selected=()
+  if (( ${#names[@]} == 1 )); then
+    selected=("${names[0]}")
+  else
+    local i idx selection
+    echo
+    echo "Cantrace files on ${DSN}:"
+    for i in "${!names[@]}"; do
+      printf "  %d) %s (%s bytes)\n" "$(( i + 1 ))" "$(basename "${names[$i]}")" "${sizes[$i]}"
+    done
+    echo
+    read -rp "Select file(s) to download (numbers separated by space, or 'a' for all): " selection
+    if [[ -z "${selection}" || "${selection}" == "a" || "${selection}" == "A" ]]; then
+      selected=("${names[@]}")
+    else
+      for idx in ${selection}; do
+        if [[ "${idx}" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#names[@]} )); then
+          selected+=("${names[$(( idx - 1 ))]}")
+        else
+          log_error "Ignoring invalid selection: ${idx}"
+        fi
+      done
+    fi
+  fi
+
+  if (( ${#selected[@]} == 0 )); then
+    log_info "No files selected on ${DSN}"
+    return 0
+  fi
+
+  log_info "Downloading ${#selected[@]} cantrace file(s) from ${DSN}:${remote_dir}..."
+  local scp_srcs=() f
+  for f in "${selected[@]}"; do
+    scp_srcs+=("root@localhost:${f}")
+  done
+  if ! run_scp "${scp_srcs[@]}" "$(pwd)/"; then
     log_error "scp from ${DSN} failed"
     return 1
   fi
 
-  while read -r size name; do
-    [ -z "${name}" ] && continue
+  for f in "${selected[@]}"; do
+    for i in "${!names[@]}"; do
+      [[ "${names[$i]}" == "${f}" ]] && size="${sizes[$i]}" && break
+    done
     local local_size local_file
-    local_file="$(pwd)/$(basename "${name}")"
+    local_file="$(pwd)/$(basename "${f}")"
     local_size=$(stat -c%s "${local_file}" 2>/dev/null || echo -1)
     if [ "${local_size}" = "${size}" ]; then
-      verified+=("${name}")
+      verified+=("${f}")
       (( downloaded++ ))
     else
-      log_error "Incomplete download for $(basename "${name}") (remote=${size} local=${local_size}), keeping it on ${DSN}"
+      log_error "Incomplete download for $(basename "${f}") (remote=${size} local=${local_size}), keeping it on ${DSN}"
       (( skipped++ ))
     fi
-  done <<< "${remote_listing}"
+  done
 
   log_info "Downloaded ${downloaded} file(s) from ${DSN}, ${skipped} kept on remote (incomplete)"
 
