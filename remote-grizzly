@@ -12,8 +12,14 @@ SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o HostKey
 SSH_WARN_PATTERN="(Warning: Permanently added|Pseudo-terminal will not be allocated|stdin: is not a tty)"
 
 SDP_IP="172.23.14.14"
-MAX_CONNECT_SECONDS=60
+MAX_CONNECT_SECONDS=120
 SDP_REQUEST_TIMEOUT=30
+MAX_PARALLEL_JOBS=5
+
+# Shared connection to the jump box, reused by every SDP request (see open_jump_master)
+CONTROL_DIR=""
+JUMP_CONTROL_OPTS=""
+REMOTE_COMMAND=""
 
 function ts() {
   date +"%H:%M:%S"
@@ -36,6 +42,8 @@ function usage() {
   echo "    dsn: The DSN of the Grizzly device to connect to"
   echo
   echo "This script resolves the DSN via SDP and opens an SSH connection to the device."
+  echo "With multiple DSNs, the selected action runs on up to ${MAX_PARALLEL_JOBS} devices"
+  echo "in parallel and every output line is prefixed with its DSN."
   echo
   exit 1
 }
@@ -43,13 +51,32 @@ function usage() {
 function show_menu() {
   echo
   echo "Select an option:"
-  echo "  1) Connect to shell"
+  echo "  1) Connect to shell (runs a single command when multiple DSNs are given)"
   echo "  2) Start CAN capture"
   echo "  3) Get cantrace files"
   echo "  4) Check capture status"
   echo "  5) Stop capture and clean files"
   echo "  q) Exit"
   echo
+}
+
+# Opens one background connection to the jump box that all SDP requests multiplex over,
+# instead of a full SSH handshake per poll. Falls back to plain connections if it fails.
+function open_jump_master() {
+  CONTROL_DIR=$(mktemp -d)
+  JUMP_CONTROL_OPTS="-o ControlPath=${CONTROL_DIR}/jump"
+  if ! timeout "${SDP_REQUEST_TIMEOUT}s" ssh ${SSH_OPTS} -i "${ENV_KEY}" ${JUMP_CONTROL_OPTS} \
+      -o ControlMaster=yes -fN "${USER}@${JUMP_BOX}" > /dev/null 2>&1; then
+    log_warn "Could not open a shared connection to ${JUMP_BOX}, using one per request"
+    JUMP_CONTROL_OPTS=""
+  fi
+}
+
+function cleanup() {
+  if [[ -n "${JUMP_CONTROL_OPTS}" ]]; then
+    ssh ${JUMP_CONTROL_OPTS} -O exit "${USER}@${JUMP_BOX}" > /dev/null 2>&1
+  fi
+  [[ -n "${CONTROL_DIR}" ]] && rm -rf "${CONTROL_DIR}"
 }
 
 # Sends an SDP request through the jump box. Sets http_code and body on success.
@@ -62,7 +89,7 @@ function sdp_request() {
 
   temp_err=$(mktemp)
   response=$(timeout "${SDP_REQUEST_TIMEOUT}s" \
-    ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" \
+    ssh ${SSH_OPTS} -i "${ENV_KEY}" ${JUMP_CONTROL_OPTS} "${USER}@${JUMP_BOX}" \
     "curl -sS --max-time ${SDP_REQUEST_TIMEOUT} -X ${method} '${sdp_url}' -w '%{http_code}'" \
     2> "${temp_err}")
   ret=$?
@@ -89,8 +116,7 @@ function resolve_sdp() {
   local dsn=$1
   local http_code
   local body
-  local deadline
-  local elapsed=0
+  local start deadline next_report
 
   log_info "Resolving ${dsn} via SDP..."
 
@@ -116,11 +142,12 @@ function resolve_sdp() {
 
   # Check every response, including the last one fetched before the deadline, so a session
   # that comes up on the final poll isn't reported as a timeout.
-  deadline=$(( SECONDS + MAX_CONNECT_SECONDS ))
+  start=${SECONDS}
+  deadline=$(( start + MAX_CONNECT_SECONDS ))
+  next_report=$(( start + 10 ))
   while true; do
     if [[ "${http_code}" == "200" ]]; then
       if [[ "$body" =~ \"local\":22,\"remote\":([0-9]+).*\"originatingHostIp\":\"([0-9.]+)\" ]]; then
-        (( elapsed >= 10 )) && echo
         PORT=${BASH_REMATCH[1]}
         IP=${BASH_REMATCH[2]}
         log_info "Resolved ${dsn} -> ${IP}:${PORT}"
@@ -128,7 +155,6 @@ function resolve_sdp() {
       fi
       log_warn "SDP GET for ${dsn} returned 200 but the tunnel data isn't ready yet, retrying..."
     elif [[ "${http_code}" != "304" ]]; then
-      (( elapsed >= 10 )) && echo
       log_error "SDP GET for ${dsn} returned ${http_code} instead of connection data"
       return 1
     fi
@@ -137,18 +163,15 @@ function resolve_sdp() {
       break
     fi
 
-    elapsed=$(( MAX_CONNECT_SECONDS - (deadline - SECONDS) ))
-    if (( elapsed >= 10 )); then
-      printf "\rWaiting for %s session... (%ss)" "${dsn}" "${elapsed}"
+    # Plain log lines instead of a \r progress line, so parallel output stays readable
+    if (( SECONDS >= next_report )); then
+      log_info "Still waiting for ${dsn} session... ($(( SECONDS - start ))s)"
+      next_report=$(( SECONDS + 10 ))
     fi
     sleep 1
 
-    if ! sdp_request GET "${dsn}"; then
-      (( elapsed >= 10 )) && echo
-      return 1
-    fi
+    sdp_request GET "${dsn}" || return 1
   done
-  (( elapsed >= 10 )) && echo
 
   log_error "Timed out waiting for ${dsn} session after ${MAX_CONNECT_SECONDS}s"
   return 1
@@ -210,7 +233,7 @@ function connect_shell() {
 function get_files() {
   local remote_dir="/opt/data"
   local pattern="*.cantrace"
-  local remote_listing name size verified=() skipped=0 downloaded=0
+  local remote_listing name size i verified=() skipped=0 downloaded=0
   local names=() sizes=()
 
   # Stop the capture first so files stop growing and the sizes listed here match the download
@@ -232,39 +255,9 @@ EOF
     names+=("${name}")
   done <<< "${remote_listing}"
 
-  local selected=()
-  if (( ${#names[@]} == 1 )); then
-    selected=("${names[0]}")
-  else
-    local i idx selection
-    echo
-    echo "Cantrace files on ${DSN}:"
-    for i in "${!names[@]}"; do
-      printf "  %d) %s (%s bytes)\n" "$(( i + 1 ))" "$(basename "${names[$i]}")" "${sizes[$i]}"
-    done
-    echo
-    read -rp "Select file(s) to download (numbers separated by space, or 'a' for all): " selection
-    if [[ -z "${selection}" || "${selection}" == "a" || "${selection}" == "A" ]]; then
-      selected=("${names[@]}")
-    else
-      for idx in ${selection}; do
-        if [[ "${idx}" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#names[@]} )); then
-          selected+=("${names[$(( idx - 1 ))]}")
-        else
-          log_error "Ignoring invalid selection: ${idx}"
-        fi
-      done
-    fi
-  fi
-
-  if (( ${#selected[@]} == 0 )); then
-    log_info "No files selected on ${DSN}"
-    return 0
-  fi
-
-  log_info "Downloading ${#selected[@]} cantrace file(s) from ${DSN}:${remote_dir}..."
+  log_info "Downloading ${#names[@]} cantrace file(s) from ${DSN}:${remote_dir}..."
   local scp_srcs=() f
-  for f in "${selected[@]}"; do
+  for f in "${names[@]}"; do
     scp_srcs+=("root@localhost:${f}")
   done
   if ! run_scp "${scp_srcs[@]}" "$(pwd)/"; then
@@ -272,18 +265,18 @@ EOF
     return 1
   fi
 
-  for f in "${selected[@]}"; do
-    for i in "${!names[@]}"; do
-      [[ "${names[$i]}" == "${f}" ]] && size="${sizes[$i]}" && break
-    done
-    local local_size local_file
+  local local_size local_file
+  for i in "${!names[@]}"; do
+    f="${names[$i]}"
+    size="${sizes[$i]}"
     local_file="$(pwd)/$(basename "${f}")"
     local_size=$(stat -c%s "${local_file}" 2>/dev/null || echo -1)
     if [ "${local_size}" = "${size}" ]; then
       verified+=("${f}")
       (( downloaded++ ))
     else
-      log_error "Incomplete download for $(basename "${f}") (remote=${size} local=${local_size}), keeping it on ${DSN}"
+      log_error "Incomplete download for $(basename "${f}")" \
+        "(remote=${size} local=${local_size}), keeping it on ${DSN}"
       (( skipped++ ))
     fi
   done
@@ -333,7 +326,11 @@ function check_status() {
     tmux ls 2>/dev/null || echo "No active session"
     echo
     echo "Cantrace files:"
-    ls -lh /opt/data/*.cantrace 2>/dev/null | awk '{print $5, $6, $7, $8, $9}' || echo "No cantrace files"
+    if ls /opt/data/*.cantrace > /dev/null 2>&1; then
+      ls -lh /opt/data/*.cantrace | awk '{print $5, $6, $7, $8, $9}'
+    else
+      echo "No cantrace files"
+    fi
 EOF
 }
 
@@ -351,16 +348,45 @@ function stop_capture() {
 EOF
 }
 
+function run_command() {
+  log_info "Running '${REMOTE_COMMAND}' on ${DSN}..."
+  run_ssh "${REMOTE_COMMAND}"
+}
+
 function execute_action() {
-  local choice=$1
-  local dsn=$2
   case "${choice}" in
-    1) connect_shell ;;
+    1)
+      if [[ -n "${REMOTE_COMMAND}" ]]; then
+        run_command
+      else
+        connect_shell
+      fi
+      ;;
     2) capture_can ;;
     3) get_files ;;
     4) check_status ;;
     5) stop_capture ;;
   esac
+}
+
+function run_job() {
+  DSN=$1
+  resolve_sdp "${DSN}" || return 1
+  execute_action
+}
+
+# Waits for any running job to finish and records its outcome
+function reap_job() {
+  local pid ret
+  wait -n -p pid "${!job_dsn[@]}"
+  ret=$?
+  if (( ret == 0 )); then
+    (( ok_count++ ))
+  else
+    (( fail_count++ ))
+    failed_dsns+=("${job_dsn[${pid}]}")
+  fi
+  unset "job_dsn[${pid}]"
 }
 
 if [ -z "$1" ]; then
@@ -383,22 +409,47 @@ if [[ "${choice}" == "q" || "${choice}" == "Q" ]]; then
   exit 0
 fi
 
+if [[ "${choice}" == "1" ]] && (( $# > 1 )); then
+  read -rp "Command to run on all ${#} devices: " REMOTE_COMMAND
+  if [[ -z "${REMOTE_COMMAND}" ]]; then
+    echo "No command given."
+    exit 1
+  fi
+fi
+
+# Turn Ctrl-C/TERM into a normal exit so the EXIT trap closes the jump box connection
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+open_jump_master
+
+if (( $# == 1 )); then
+  run_job "$1"
+  exit $?
+fi
+
 ok_count=0
 fail_count=0
+failed_dsns=()
+declare -A job_dsn
 
 for dsn in "$@"; do
-  DSN=${dsn}
-  if ! resolve_sdp "${dsn}"; then
-    (( fail_count++ ))
-    continue
-  fi
-  if execute_action "${choice}" "${dsn}"; then
-    (( ok_count++ ))
-  else
-    (( fail_count++ ))
-  fi
+  while (( ${#job_dsn[@]} >= MAX_PARALLEL_JOBS )); do
+    reap_job
+  done
+  # pipefail makes the job's status the action's, not sed's
+  (
+    set -o pipefail
+    run_job "${dsn}" < /dev/null 2>&1 | sed -u "s/^/[${dsn}] /"
+  ) &
+  job_dsn[$!]=${dsn}
 done
 
-if (( $# > 1 )); then
-  log_info "Summary: ${ok_count} succeeded, ${fail_count} failed"
+while (( ${#job_dsn[@]} > 0 )); do
+  reap_job
+done
+
+log_info "Summary: ${ok_count} succeeded, ${fail_count} failed"
+if (( fail_count > 0 )); then
+  log_error "Failed: ${failed_dsns[*]}"
+  exit 1
 fi
