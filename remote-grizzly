@@ -213,7 +213,9 @@ function get_files() {
   local remote_listing name size verified=() skipped=0 downloaded=0
   local names=() sizes=()
 
+  # Stop the capture first so files stop growing and the sizes listed here match the download
   remote_listing=$(run_ssh << EOF
+    tmux kill-server 2>/dev/null
     for f in ${remote_dir}/${pattern}; do
       [ -e "\${f}" ] && stat -c '%s %n' "\${f}"
     done
@@ -294,7 +296,7 @@ EOF
   fi
 
   log_info "Removing ${#verified[@]} verified cantrace file(s) on ${DSN}..."
-  run_ssh "tmux kill-server 2>/dev/null; rm -f ${verified[*]@Q} 2>/dev/null"
+  run_ssh "rm -f ${verified[*]@Q} 2>/dev/null"
 }
 
 function capture_can() {
