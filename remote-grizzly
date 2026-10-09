@@ -52,33 +52,53 @@ function show_menu() {
   echo
 }
 
-function resolve_sdp() {
-  local dsn=$1
+# Sends an SDP request through the jump box. Sets http_code and body on success.
+# Only reports a timeout when timeout(1) or curl actually hit their time limit.
+function sdp_request() {
+  local method=$1
+  local dsn=$2
   local sdp_url="http://${SDP_IP}:8080/session/${dsn}"
-  local response
-  local http_code
-  local body
-  local i
+  local temp_err response ret filtered
 
-  log_info "Resolving ${dsn} via SDP..."
+  temp_err=$(mktemp)
+  response=$(timeout "${SDP_REQUEST_TIMEOUT}s" \
+    ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" \
+    "curl -sS --max-time ${SDP_REQUEST_TIMEOUT} -X ${method} '${sdp_url}' -w '%{http_code}'" \
+    2> "${temp_err}")
+  ret=$?
+  filtered=$(grep -v -E "${SSH_WARN_PATTERN}" "${temp_err}")
+  rm -f "${temp_err}"
 
-  response=$(timeout "${SDP_REQUEST_TIMEOUT}s" ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s --max-time ${SDP_REQUEST_TIMEOUT} -X GET '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
-  if (( $? != 0 )); then
-    log_error "SDP GET for ${dsn} failed or timed out after ${SDP_REQUEST_TIMEOUT}s"
+  if (( ret == 124 )); then
+    log_error "SDP ${method} for ${dsn} timed out after ${SDP_REQUEST_TIMEOUT}s"
+    return 1
+  elif (( ret == 28 )); then
+    log_error "SDP ${method} for ${dsn}: curl on jump box timed out after ${SDP_REQUEST_TIMEOUT}s"
+    return 1
+  elif (( ret != 0 )); then
+    log_error "SDP ${method} for ${dsn} failed (exit ${ret})"
+    [[ -n "${filtered}" ]] && echo "${filtered}" | sed 's/^/    /' >&2
     return 1
   fi
 
   http_code="${response: -3}"
   body="${response:0:${#response}-3}"
+}
+
+function resolve_sdp() {
+  local dsn=$1
+  local http_code
+  local body
+  local deadline
+  local elapsed=0
+
+  log_info "Resolving ${dsn} via SDP..."
+
+  sdp_request GET "${dsn}" || return 1
 
   if [[ "${http_code}" == "404" ]]; then
     log_info "No existing session for ${dsn}, requesting a new one..."
-    response=$(timeout "${SDP_REQUEST_TIMEOUT}s" ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s --max-time ${SDP_REQUEST_TIMEOUT} -X PUT '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
-    if (( $? != 0 )); then
-      log_error "SDP PUT for ${dsn} failed or timed out after ${SDP_REQUEST_TIMEOUT}s"
-      return 1
-    fi
-    http_code="${response: -3}"
+    sdp_request PUT "${dsn}" || return 1
     if [[ "${http_code}" != "200" && "${http_code}" != "202" ]]; then
       log_error "SDP PUT for ${dsn} returned ${http_code}, session was not started"
       return 1
@@ -94,9 +114,13 @@ function resolve_sdp() {
     log_warn "Unexpected initial SDP status ${http_code} for ${dsn}"
   fi
 
-  for ((i = 0; i < MAX_CONNECT_SECONDS; ++i)); do
+  # Check every response, including the last one fetched before the deadline, so a session
+  # that comes up on the final poll isn't reported as a timeout.
+  deadline=$(( SECONDS + MAX_CONNECT_SECONDS ))
+  while true; do
     if [[ "${http_code}" == "200" ]]; then
       if [[ "$body" =~ \"local\":22,\"remote\":([0-9]+).*\"originatingHostIp\":\"([0-9.]+)\" ]]; then
+        (( elapsed >= 10 )) && echo
         PORT=${BASH_REMATCH[1]}
         IP=${BASH_REMATCH[2]}
         log_info "Resolved ${dsn} -> ${IP}:${PORT}"
@@ -104,24 +128,27 @@ function resolve_sdp() {
       fi
       log_warn "SDP GET for ${dsn} returned 200 but the tunnel data isn't ready yet, retrying..."
     elif [[ "${http_code}" != "304" ]]; then
+      (( elapsed >= 10 )) && echo
       log_error "SDP GET for ${dsn} returned ${http_code} instead of connection data"
       return 1
     fi
 
-    if (( i >= 10 )); then
-      printf "\rWaiting for %s session... (%ss)" "${dsn}" "${i}"
+    if (( SECONDS >= deadline )); then
+      break
+    fi
+
+    elapsed=$(( MAX_CONNECT_SECONDS - (deadline - SECONDS) ))
+    if (( elapsed >= 10 )); then
+      printf "\rWaiting for %s session... (%ss)" "${dsn}" "${elapsed}"
     fi
     sleep 1
 
-    response=$(timeout "${SDP_REQUEST_TIMEOUT}s" ssh ${SSH_OPTS} -i "${ENV_KEY}" "${USER}@${JUMP_BOX}" "curl -s --max-time ${SDP_REQUEST_TIMEOUT} -X GET '${sdp_url}' -w '%{http_code}'" 2>/dev/null)
-    if (( $? != 0 )); then
-      log_error "SDP GET for ${dsn} failed or timed out after ${SDP_REQUEST_TIMEOUT}s"
+    if ! sdp_request GET "${dsn}"; then
+      (( elapsed >= 10 )) && echo
       return 1
     fi
-    http_code="${response: -3}"
-    body="${response:0:${#response}-3}"
   done
-  (( i >= 10 )) && echo
+  (( elapsed >= 10 )) && echo
 
   log_error "Timed out waiting for ${dsn} session after ${MAX_CONNECT_SECONDS}s"
   return 1
@@ -275,7 +302,7 @@ function capture_can() {
   local filename
   local output
   timestamp=$(date +"%Y%m%d_%H%M%S")
-  filename="${timestamp}.cantrace"
+  filename="${DSN}_${timestamp}.cantrace"
 
   log_info "Starting CAN capture on ${DSN}, writing to ${filename}..."
 
