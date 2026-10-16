@@ -14,12 +14,18 @@ SSH_WARN_PATTERN="(Warning: Permanently added|Pseudo-terminal will not be alloca
 SDP_IP="172.23.14.14"
 MAX_CONNECT_SECONDS=120
 SDP_REQUEST_TIMEOUT=30
-MAX_PARALLEL_JOBS=5
+MAX_PARALLEL_JOBS=10
+PANEL_REFRESH_SECONDS=0.1
 
+# Per-run temp dir: jump box control socket plus, for multi-DSN runs, per-DSN state files
+RUN_DIR=""
 # Shared connection to the jump box, reused by every SDP request (see open_jump_master)
-CONTROL_DIR=""
 JUMP_CONTROL_OPTS=""
-REMOTE_COMMAND=""
+# Set inside each job of a multi-DSN run; the table reads the job's phase, detail and error here
+STATE_FILE=""
+ERROR_FILE=""
+LAST_ERROR=""
+PANEL=0
 
 function ts() {
   date +"%H:%M:%S"
@@ -34,7 +40,25 @@ function log_warn() {
 }
 
 function log_error() {
+  LAST_ERROR="$*"
   echo "[$(ts)] ERROR $*" >&2
+  [[ -n "${ERROR_FILE}" ]] && printf '%s' "$*" > "${ERROR_FILE}"
+}
+
+# Updates the job's row in the multi-DSN table: a short phase name and a detail message.
+# No-op for single-DSN runs, which keep the plain log output.
+function set_status() {
+  [[ -z "${STATE_FILE}" ]] && return
+  printf '%s\t%s' "$1" "$2" > "${STATE_FILE}.tmp" && mv -f "${STATE_FILE}.tmp" "${STATE_FILE}"
+}
+
+function human_size() {
+  numfmt --to=iec --format='%.1f' "$1"
+}
+
+# Prints an ssh/scp stderr capture as a single line, without the usual noise
+function ssh_error() {
+  grep -v -E "${SSH_WARN_PATTERN}" "$1" | tr -s '\n' ' ' | sed 's/ *$//'
 }
 
 function usage() {
@@ -43,7 +67,7 @@ function usage() {
   echo
   echo "This script resolves the DSN via SDP and opens an SSH connection to the device."
   echo "With multiple DSNs, the selected action runs on up to ${MAX_PARALLEL_JOBS} devices"
-  echo "in parallel and every output line is prefixed with its DSN."
+  echo "in parallel and a table shows the live status of each one."
   echo
   exit 1
 }
@@ -51,7 +75,7 @@ function usage() {
 function show_menu() {
   echo
   echo "Select an option:"
-  echo "  1) Connect to shell (runs a single command when multiple DSNs are given)"
+  echo "  1) Connect to shell (single DSN only)"
   echo "  2) Start CAN capture"
   echo "  3) Get cantrace files"
   echo "  4) Check capture status"
@@ -63,8 +87,7 @@ function show_menu() {
 # Opens one background connection to the jump box that all SDP requests multiplex over,
 # instead of a full SSH handshake per poll. Falls back to plain connections if it fails.
 function open_jump_master() {
-  CONTROL_DIR=$(mktemp -d)
-  JUMP_CONTROL_OPTS="-o ControlPath=${CONTROL_DIR}/jump"
+  JUMP_CONTROL_OPTS="-o ControlPath=${RUN_DIR}/jump"
   if ! timeout "${SDP_REQUEST_TIMEOUT}s" ssh ${SSH_OPTS} -i "${ENV_KEY}" ${JUMP_CONTROL_OPTS} \
       -o ControlMaster=yes -fN "${USER}@${JUMP_BOX}" > /dev/null 2>&1; then
     log_warn "Could not open a shared connection to ${JUMP_BOX}, using one per request"
@@ -73,10 +96,11 @@ function open_jump_master() {
 }
 
 function cleanup() {
+  (( PANEL )) && printf '\033[?25h'
   if [[ -n "${JUMP_CONTROL_OPTS}" ]]; then
     ssh ${JUMP_CONTROL_OPTS} -O exit "${USER}@${JUMP_BOX}" > /dev/null 2>&1
   fi
-  [[ -n "${CONTROL_DIR}" ]] && rm -rf "${CONTROL_DIR}"
+  [[ -n "${RUN_DIR}" ]] && rm -rf "${RUN_DIR}"
 }
 
 # Sends an SDP request through the jump box. Sets http_code and body on success.
@@ -85,26 +109,26 @@ function sdp_request() {
   local method=$1
   local dsn=$2
   local sdp_url="http://${SDP_IP}:8080/session/${dsn}"
-  local temp_err response ret filtered
+  local temp_err response ret reason
 
   temp_err=$(mktemp)
-  response=$(timeout "${SDP_REQUEST_TIMEOUT}s" \
+  # Extra margin so a slow SDP shows up as curl's timeout rather than the ssh one
+  response=$(timeout "$(( SDP_REQUEST_TIMEOUT + 10 ))s" \
     ssh ${SSH_OPTS} -i "${ENV_KEY}" ${JUMP_CONTROL_OPTS} "${USER}@${JUMP_BOX}" \
     "curl -sS --max-time ${SDP_REQUEST_TIMEOUT} -X ${method} '${sdp_url}' -w '%{http_code}'" \
     2> "${temp_err}")
   ret=$?
-  filtered=$(grep -v -E "${SSH_WARN_PATTERN}" "${temp_err}")
+  reason=$(ssh_error "${temp_err}")
   rm -f "${temp_err}"
 
   if (( ret == 124 )); then
-    log_error "SDP ${method} for ${dsn} timed out after ${SDP_REQUEST_TIMEOUT}s"
+    log_error "SDP ${method}: jump box did not answer within $(( SDP_REQUEST_TIMEOUT + 10 ))s"
     return 1
   elif (( ret == 28 )); then
-    log_error "SDP ${method} for ${dsn}: curl on jump box timed out after ${SDP_REQUEST_TIMEOUT}s"
+    log_error "SDP ${method}: SDP did not answer within ${SDP_REQUEST_TIMEOUT}s"
     return 1
   elif (( ret != 0 )); then
-    log_error "SDP ${method} for ${dsn} failed (exit ${ret})"
-    [[ -n "${filtered}" ]] && echo "${filtered}" | sed 's/^/    /' >&2
+    log_error "SDP ${method} failed (exit ${ret})${reason:+: ${reason}}"
     return 1
   fi
 
@@ -119,14 +143,16 @@ function resolve_sdp() {
   local start deadline next_report
 
   log_info "Resolving ${dsn} via SDP..."
+  set_status session "resolving"
 
   sdp_request GET "${dsn}" || return 1
 
   if [[ "${http_code}" == "404" ]]; then
     log_info "No existing session for ${dsn}, requesting a new one..."
+    set_status session "requesting session"
     sdp_request PUT "${dsn}" || return 1
     if [[ "${http_code}" != "200" && "${http_code}" != "202" ]]; then
-      log_error "SDP PUT for ${dsn} returned ${http_code}, session was not started"
+      log_error "SDP PUT returned ${http_code}, session was not started"
       return 1
     fi
     log_info "Session requested for ${dsn}, waiting for the tunnel to come up..."
@@ -153,9 +179,9 @@ function resolve_sdp() {
         log_info "Resolved ${dsn} -> ${IP}:${PORT}"
         return 0
       fi
-      log_warn "SDP GET for ${dsn} returned 200 but the tunnel data isn't ready yet, retrying..."
+      log_warn "SDP GET returned 200 but the tunnel data isn't ready yet, retrying..."
     elif [[ "${http_code}" != "304" ]]; then
-      log_error "SDP GET for ${dsn} returned ${http_code} instead of connection data"
+      log_error "SDP GET returned ${http_code} instead of connection data"
       return 1
     fi
 
@@ -163,7 +189,7 @@ function resolve_sdp() {
       break
     fi
 
-    # Plain log lines instead of a \r progress line, so parallel output stays readable
+    set_status session "waiting for tunnel"
     if (( SECONDS >= next_report )); then
       log_info "Still waiting for ${dsn} session... ($(( SECONDS - start ))s)"
       next_report=$(( SECONDS + 10 ))
@@ -173,13 +199,14 @@ function resolve_sdp() {
     sdp_request GET "${dsn}" || return 1
   done
 
-  log_error "Timed out waiting for ${dsn} session after ${MAX_CONNECT_SECONDS}s"
+  log_error "tunnel not ready after ${MAX_CONNECT_SECONDS}s"
   return 1
 }
 
 function run_ssh() {
   local temp_err
   local temp_out
+  local reason
   temp_err=$(mktemp)
   temp_out=$(mktemp)
 
@@ -188,19 +215,13 @@ function run_ssh() {
 
   [ -s "${temp_out}" ] && cat "${temp_out}"
 
-  if (( ret != 0 )); then
-    if (( ret == 124 )); then
-      log_error "SSH command on ${DSN} timed out after 30s"
-    elif grep -q "Connection refused" "${temp_err}"; then
-      log_error "Connection to ${DSN} refused at ${IP}:${PORT}"
-    else
-      local filtered
-      filtered=$(grep -v -E "${SSH_WARN_PATTERN}" "${temp_err}")
-      if [[ -n "${filtered}" ]]; then
-        log_error "SSH command on ${DSN} failed (exit ${ret}):"
-        echo "${filtered}" | sed 's/^/    /' >&2
-      fi
-    fi
+  if (( ret == 124 )); then
+    log_error "SSH timed out after 30s"
+  elif (( ret != 0 )) && grep -q "Connection refused" "${temp_err}"; then
+    log_error "connection refused at ${IP}:${PORT}"
+  elif (( ret != 0 )); then
+    reason=$(ssh_error "${temp_err}")
+    log_error "SSH failed (exit ${ret})${reason:+: ${reason}}"
   fi
 
   rm -f "${temp_err}" "${temp_out}"
@@ -210,11 +231,20 @@ function run_ssh() {
 function run_scp() {
   local args=("$@")
   local dest="${args[-1]}"
+  local temp_err ret reason
   unset 'args[-1]'
+  temp_err=$(mktemp)
 
   scp -O ${SSH_OPTS} -o ProxyCommand="ssh -W %h:%p ${SSH_OPTS} -i ${ENV_KEY} ${USER}@${IP}" -P "${PORT}" -i "${PCG_KEY}" \
-    "${args[@]}" "${dest}" 2> >(grep -v -E "${SSH_WARN_PATTERN}" >&2)
-  return $?
+    "${args[@]}" "${dest}" 2> "${temp_err}"
+  ret=$?
+  if (( ret != 0 )); then
+    reason=$(ssh_error "${temp_err}")
+    log_error "scp failed (exit ${ret})${reason:+: ${reason}}"
+  fi
+
+  rm -f "${temp_err}"
+  return ${ret}
 }
 
 function connect_shell() {
@@ -234,18 +264,25 @@ function get_files() {
   local remote_dir="/opt/data"
   local pattern="*.cantrace"
   local remote_listing name size i verified=() skipped=0 downloaded=0
-  local names=() sizes=()
+  local names=() sizes=() total_bytes=0 verified_bytes=0
 
+  set_status list "listing files"
   # Stop the capture first so files stop growing and the sizes listed here match the download
   remote_listing=$(run_ssh << EOF
     tmux kill-server 2>/dev/null
     for f in ${remote_dir}/${pattern}; do
       [ -e "\${f}" ] && stat -c '%s %n' "\${f}"
     done
+    # The unmatched-glob test above would otherwise make "no files" exit 1
+    exit 0
 EOF
 )
+  # A failed listing must not be mistaken for "no files"
+  (( $? != 0 )) && return 1
+
   if [ -z "${remote_listing}" ]; then
     log_info "No cantrace files found on ${DSN}"
+    set_status done "no files"
     return 0
   fi
 
@@ -253,17 +290,16 @@ EOF
     [ -z "${name}" ] && continue
     sizes+=("${size}")
     names+=("${name}")
+    (( total_bytes += size ))
   done <<< "${remote_listing}"
 
   log_info "Downloading ${#names[@]} cantrace file(s) from ${DSN}:${remote_dir}..."
+  set_status download "${#names[@]} file(s), $(human_size "${total_bytes}")"
   local scp_srcs=() f
   for f in "${names[@]}"; do
     scp_srcs+=("root@localhost:${f}")
   done
-  if ! run_scp "${scp_srcs[@]}" "$(pwd)/"; then
-    log_error "scp from ${DSN} failed"
-    return 1
-  fi
+  run_scp "${scp_srcs[@]}" "$(pwd)/" || return 1
 
   local local_size local_file
   for i in "${!names[@]}"; do
@@ -274,8 +310,9 @@ EOF
     if [ "${local_size}" = "${size}" ]; then
       verified+=("${f}")
       (( downloaded++ ))
+      (( verified_bytes += size ))
     else
-      log_error "Incomplete download for $(basename "${f}")" \
+      log_warn "Incomplete download for $(basename "${f}")" \
         "(remote=${size} local=${local_size}), keeping it on ${DSN}"
       (( skipped++ ))
     fi
@@ -284,12 +321,22 @@ EOF
   log_info "Downloaded ${downloaded} file(s) from ${DSN}, ${skipped} kept on remote (incomplete)"
 
   if (( ${#verified[@]} == 0 )); then
-    log_info "Nothing verified to remove on ${DSN}"
-    return 0
+    log_error "${skipped} file(s) incomplete, kept on device"
+    return 1
   fi
 
   log_info "Removing ${#verified[@]} verified cantrace file(s) on ${DSN}..."
-  run_ssh "rm -f ${verified[*]@Q} 2>/dev/null"
+  set_status cleanup "removing ${#verified[@]} file(s) from device"
+  if ! run_ssh "rm -f ${verified[*]@Q} 2>/dev/null"; then
+    log_error "${downloaded} downloaded, removing them from device failed: ${LAST_ERROR}"
+    return 1
+  fi
+  if (( skipped > 0 )); then
+    log_error "${downloaded} downloaded, ${skipped} incomplete kept on device"
+    return 1
+  fi
+  set_status done \
+    "${downloaded} downloaded ($(human_size "${verified_bytes}")), removed from device"
 }
 
 function capture_can() {
@@ -300,6 +347,7 @@ function capture_can() {
   filename="${DSN}_${timestamp}.cantrace"
 
   log_info "Starting CAN capture on ${DSN}, writing to ${filename}..."
+  set_status capture "starting"
 
   output=$(run_ssh << EOF
     tmux kill-server 2>/dev/null
@@ -309,59 +357,78 @@ function capture_can() {
     ls -lh /opt/data/*.cantrace 2>/dev/null | awk '{print \$5, \$6, \$7, \$8, \$9}'
 EOF
 )
-  echo "${output}"
+  (( $? != 0 )) && return 1
+  [[ -z "${STATE_FILE}" ]] && echo "${output}"
 
   if echo "${output}" | grep -q "^cantrace:"; then
     log_info "Capture session 'cantrace' is running on ${DSN}"
+    set_status done "capturing to ${filename}"
   else
-    log_error "Capture session did not start on ${DSN}"
+    log_error "capture session did not start"
     return 1
   fi
 }
 
 function check_status() {
+  local output state count=0 total_bytes=0 size name summary
+  local files=()
+
   log_info "Checking capture status on ${DSN}..."
-  run_ssh << 'EOF'
-    echo "Active sessions:"
-    tmux ls 2>/dev/null || echo "No active session"
-    echo
-    echo "Cantrace files:"
-    if ls /opt/data/*.cantrace > /dev/null 2>&1; then
-      ls -lh /opt/data/*.cantrace | awk '{print $5, $6, $7, $8, $9}'
-    else
-      echo "No cantrace files"
-    fi
+  set_status status "checking"
+  output=$(run_ssh << 'EOF'
+    tmux has-session -t cantrace 2>/dev/null && echo capturing || echo idle
+    for f in /opt/data/*.cantrace; do
+      [ -e "${f}" ] && stat -c '%s %n' "${f}"
+    done
+    # The unmatched-glob test above would otherwise make "no files" exit 1
+    exit 0
 EOF
+)
+  (( $? != 0 )) && return 1
+
+  state=$(head -n 1 <<< "${output}")
+  while read -r size name; do
+    [ -z "${name}" ] && continue
+    files+=("$(printf '%8s  %s' "$(human_size "${size}")" "${name}")")
+    (( count++, total_bytes += size ))
+  done < <(tail -n +2 <<< "${output}")
+
+  if (( count == 0 )); then
+    summary="${state} · no files"
+  else
+    summary="${state} · ${count} file(s), $(human_size "${total_bytes}")"
+  fi
+
+  log_info "${summary}"
+  if [[ -z "${STATE_FILE}" ]] && (( count > 0 )); then
+    printf '%s\n' "${files[@]}"
+  fi
+  set_status done "${summary}"
 }
 
 function stop_capture() {
+  local output
   log_info "Stopping capture and cleaning up files on ${DSN}..."
-  run_ssh << 'EOF'
+  set_status stop "stopping capture"
+  output=$(run_ssh << 'EOF'
     tmux kill-server 2>/dev/null
     COUNT=$(ls -1 /opt/data/*.cantrace 2>/dev/null | wc -l)
     if [ $COUNT -gt 0 ]; then
       rm -f /opt/data/*.cantrace 2>/dev/null
       echo "$COUNT file(s) removed"
     else
-      echo "No cantrace files found"
+      echo "no files to remove"
     fi
 EOF
-}
-
-function run_command() {
-  log_info "Running '${REMOTE_COMMAND}' on ${DSN}..."
-  run_ssh "${REMOTE_COMMAND}"
+)
+  (( $? != 0 )) && return 1
+  log_info "${output}"
+  set_status done "stopped · ${output}"
 }
 
 function execute_action() {
   case "${choice}" in
-    1)
-      if [[ -n "${REMOTE_COMMAND}" ]]; then
-        run_command
-      else
-        connect_shell
-      fi
-      ;;
+    1) connect_shell ;;
     2) capture_can ;;
     3) get_files ;;
     4) check_status ;;
@@ -375,18 +442,116 @@ function run_job() {
   execute_action
 }
 
-# Waits for any running job to finish and records its outcome
-function reap_job() {
-  local pid ret
-  wait -n -p pid "${!job_dsn[@]}"
-  ret=$?
-  if (( ret == 0 )); then
-    (( ok_count++ ))
-  else
-    (( fail_count++ ))
-    failed_dsns+=("${job_dsn[${pid}]}")
-  fi
-  unset "job_dsn[${pid}]"
+# Starts a background job for one DSN. Its output is discarded; the job reports progress
+# through its state/error files and touches <dsn>.done right before exiting, so the
+# scheduler can poll for completion without blocking the table redraw.
+function start_job() {
+  local dsn=$1
+  local base="${RUN_DIR}/${dsn}"
+  job_status[${dsn}]=running
+  job_start[${dsn}]=${SECONDS}
+  (
+    STATE_FILE="${base}.state"
+    ERROR_FILE="${base}.error"
+    run_job "${dsn}" < /dev/null > /dev/null 2>&1
+    ret=$?
+    touch "${base}.done"
+    exit ${ret}
+  ) &
+  job_pid[${dsn}]=$!
+}
+
+# Records the outcome of every job that has finished since the last check
+function collect_jobs() {
+  local dsn
+  for dsn in "${dsns[@]}"; do
+    [[ "${job_status[${dsn}]}" == "running" && -e "${RUN_DIR}/${dsn}.done" ]] || continue
+    if wait "${job_pid[${dsn}]}"; then
+      job_status[${dsn}]=ok
+      (( ok_count++ ))
+    else
+      job_status[${dsn}]=failed
+      (( fail_count++ ))
+    fi
+    job_end[${dsn}]=${SECONDS}
+    (( running-- ))
+    # Without the live panel, print each row once, when its job finishes
+    if (( ! PANEL )); then
+      format_row "${dsn}"
+      printf '%s\n' "${ROW}"
+    fi
+  done
+}
+
+# Formats one table row into ROW (printf -v avoids a subshell per row on every redraw)
+function format_row() {
+  local dsn=$1
+  local base="${RUN_DIR}/${dsn}"
+  local icon color elapsed phase="" detail="" err=""
+
+  [[ -e "${base}.state" ]] && IFS=$'\t' read -r phase detail < "${base}.state"
+  case "${job_status[${dsn}]}" in
+    queued)
+      icon='·' color=${C_DIM} phase=queued detail="" elapsed='-'
+      ;;
+    running)
+      icon=${SPINNER[spin_frame % ${#SPINNER[@]}]} color=${C_YELLOW}
+      elapsed="$(( SECONDS - job_start[${dsn}] ))s"
+      ;;
+    ok)
+      icon='✔' color=${C_GREEN} phase=done
+      elapsed="$(( job_end[${dsn}] - job_start[${dsn}] ))s"
+      ;;
+    failed)
+      [[ -e "${base}.error" ]] && read -r err < "${base}.error"
+      detail="${phase:+${phase}: }${err:-unknown error}"
+      icon='✖' color=${C_RED} phase=failed
+      elapsed="$(( job_end[${dsn}] - job_start[${dsn}] ))s"
+      ;;
+  esac
+  printf -v ROW ' %-*s  %s%s %-10s%s %5s  %s' "${dsn_width}" "${dsn}" \
+    "${color}" "${icon}" "${phase}" "${C_RESET}" "${elapsed}" "${detail:0:detail_width}"
+}
+
+function format_footer() {
+  local queued=$(( ${#dsns[@]} - next ))
+  local running_icon='⠿'
+  (( running > 0 )) && running_icon=${SPINNER[spin_frame % ${#SPINNER[@]}]}
+  printf -v ROW ' %s✔ %d done%s   %s%s %d running%s   %s✖ %d failed%s   %s· %d queued%s    %ds' \
+    "${C_GREEN}" "${ok_count}" "${C_RESET}" \
+    "${C_YELLOW}" "${running_icon}" "${running}" "${C_RESET}" \
+    "${C_RED}" "${fail_count}" "${C_RESET}" \
+    "${C_DIM}" "${queued}" "${C_RESET}" \
+    $(( SECONDS - run_start ))
+}
+
+# Sizes the DETAIL column to the terminal so no line wraps and breaks the in-place redraw
+function update_layout() {
+  local cols
+  cols=$(tput cols 2>/dev/null || echo 100)
+  # Row prefix (DSN, STATUS, TIME columns) is dsn_width + 23 chars; keep the last column free
+  detail_width=$(( cols - dsn_width - 24 ))
+  (( detail_width < 10 )) && detail_width=10
+  printf -v SEPARATOR '%*s' "$(( cols - 2 < 100 ? cols - 2 : 100 ))" ''
+  SEPARATOR=" ${SEPARATOR// /─}"
+  printf -v HEADER ' %-*s  %-12s %5s  %s' "${dsn_width}" "DSN" "STATUS" "TIME" "DETAIL"
+}
+
+function render_panel() {
+  local dsn frame=""
+  update_layout
+  (( spin_frame++ ))
+  (( panel_drawn )) && frame+=$'\033'"[$(( ${#dsns[@]} + 4 ))A"
+  panel_drawn=1
+
+  frame+=$'\033[2K'"${HEADER}"$'\n'$'\033[2K'"${SEPARATOR}"$'\n'
+  for dsn in "${dsns[@]}"; do
+    format_row "${dsn}"
+    frame+=$'\033[2K'"${ROW}"$'\n'
+  done
+  format_footer
+  frame+=$'\033[2K'"${SEPARATOR}"$'\n'$'\033[2K'"${ROW}"$'\n'
+  printf '%s' "${frame}"
 }
 
 if [ -z "$1" ]; then
@@ -410,16 +575,14 @@ if [[ "${choice}" == "q" || "${choice}" == "Q" ]]; then
 fi
 
 if [[ "${choice}" == "1" ]] && (( $# > 1 )); then
-  read -rp "Command to run on all ${#} devices: " REMOTE_COMMAND
-  if [[ -z "${REMOTE_COMMAND}" ]]; then
-    echo "No command given."
-    exit 1
-  fi
+  echo "Option 1 (shell) works with a single DSN only."
+  exit 1
 fi
 
 # Turn Ctrl-C/TERM into a normal exit so the EXIT trap closes the jump box connection
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+RUN_DIR=$(mktemp -d)
 open_jump_master
 
 if (( $# == 1 )); then
@@ -427,29 +590,62 @@ if (( $# == 1 )); then
   exit $?
 fi
 
+# Drop duplicate DSNs, keeping the given order; each DSN owns its files in RUN_DIR
+dsns=()
+declare -A seen
+for dsn in "$@"; do
+  [[ -n "${seen[${dsn}]}" ]] && continue
+  seen[${dsn}]=1
+  dsns+=("${dsn}")
+done
+
+SPINNER=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
 ok_count=0
 fail_count=0
-failed_dsns=()
-declare -A job_dsn
-
-for dsn in "$@"; do
-  while (( ${#job_dsn[@]} >= MAX_PARALLEL_JOBS )); do
-    reap_job
-  done
-  # pipefail makes the job's status the action's, not sed's
-  (
-    set -o pipefail
-    run_job "${dsn}" < /dev/null 2>&1 | sed -u "s/^/[${dsn}] /"
-  ) &
-  job_dsn[$!]=${dsn}
+running=0
+next=0
+panel_drawn=0
+spin_frame=0
+dsn_width=3
+run_start=${SECONDS}
+declare -A job_pid job_status job_start job_end
+for dsn in "${dsns[@]}"; do
+  job_status[${dsn}]=queued
+  (( ${#dsn} > dsn_width )) && dsn_width=${#dsn}
 done
 
-while (( ${#job_dsn[@]} > 0 )); do
-  reap_job
-done
-
-log_info "Summary: ${ok_count} succeeded, ${fail_count} failed"
-if (( fail_count > 0 )); then
-  log_error "Failed: ${failed_dsns[*]}"
-  exit 1
+# The live panel needs a terminal tall enough to redraw every line in place; otherwise the
+# same table is printed row by row as jobs finish
+C_DIM="" C_YELLOW="" C_GREEN="" C_RED="" C_RESET=""
+if [[ -t 1 ]] && (( ${#dsns[@]} + 5 <= $(tput lines) )); then
+  PANEL=1
+  C_DIM=$'\033[2m' C_YELLOW=$'\033[33m' C_GREEN=$'\033[32m' C_RED=$'\033[31m'
+  C_RESET=$'\033[0m'
+  printf '\033[?25l'
+  echo
+else
+  update_layout
+  echo
+  printf '%s\n%s\n' "${HEADER}" "${SEPARATOR}"
 fi
+
+while (( next < ${#dsns[@]} || running > 0 )); do
+  while (( running < MAX_PARALLEL_JOBS && next < ${#dsns[@]} )); do
+    start_job "${dsns[next]}"
+    (( next++, running++ ))
+  done
+  collect_jobs
+  if (( PANEL )); then
+    render_panel
+    sleep "${PANEL_REFRESH_SECONDS}"
+  elif (( running > 0 )); then
+    sleep 0.5
+  fi
+done
+
+if (( ! PANEL )); then
+  format_footer
+  printf '%s\n%s\n' "${SEPARATOR}" "${ROW}"
+fi
+
+(( fail_count == 0 ))
