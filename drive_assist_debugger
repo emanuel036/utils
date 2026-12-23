@@ -11,6 +11,10 @@ import time
 from datetime import datetime
 import can
 
+# The dashcam only finishes detecting the CAN speed if frames arrive in 4 consecutive
+# 200 ms windows, so anything slower than 200 ms leaves the bus disconnected.
+SEND_INTERVAL_S = 0.1
+
 
 class CANVideoControl:
     def __init__(self, root):
@@ -272,19 +276,21 @@ class CANVideoControl:
             self.send_can_message("18FDCCFF", f"FF{val:01X}FFFFFFFFFFFFF")
         
         if self.fl_right_turn_enabled.get() or self.fl_left_turn_enabled.get() or self.fl_hazard_enabled.get():
-            byte_val = 0xFF
+            # The dashcam only accepts this PGN from source address 0x21.
+            # Bits 5-6: left, bits 7-8: right (0 = off, 1 = on); hazard turns both on
+            byte_val = 0x0F
             if self.fl_left_turn_enabled.get() and self.fl_left_turn_state.get():
-                byte_val = 0x20
+                byte_val |= 0x10
             if self.fl_right_turn_enabled.get() and self.fl_right_turn_state.get():
-                byte_val |= 0x80
+                byte_val |= 0x40
             if self.fl_hazard_enabled.get() and self.fl_hazard_state.get():
-                byte_val |= 0x30
-            self.send_can_message("18FF00FF", f"FFFF{byte_val:02X}FFFFFFFFFF")
+                byte_val |= 0x50
+            self.send_can_message("18FF0021", f"FF{byte_val:02X}FFFFFFFFFFFF")
     
     def can_loop(self):
         while self.can_running:
             self.send_messages()
-            time.sleep(1)
+            time.sleep(SEND_INTERVAL_S)
     
     def toggle_sending(self):
         if not self.can_running:
